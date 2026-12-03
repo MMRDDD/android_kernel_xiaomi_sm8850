@@ -162,6 +162,8 @@ source "$(KCONFIG_EXT_PREFIX)drivers/tee/mitee/Kconfig"
 
 source "$(KCONFIG_EXT_PREFIX)drivers/ir-spi/Kconfig"
 
+source "$(KCONFIG_EXT_PREFIX)drivers/stmvl53l5/Kconfig"
+
 source "$(KCONFIG_EXT_PREFIX)drivers/thermal/xiaomi/Kconfig"
 
 source "$(KCONFIG_EXT_PREFIX)drivers/input/misc/cs40l26_haptic/Kconfig"

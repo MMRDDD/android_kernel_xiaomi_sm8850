@@ -2,6 +2,7 @@ xiaomi_targets = [
     # keep sorted
     "byron",
     "myron",
+    "nezha",
     "pandora",
     "popsicle",
     "pudding",

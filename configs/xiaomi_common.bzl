@@ -29,3 +29,9 @@ xiaomi_cs40l26_config = {
     "CONFIG_INPUT_CS40L26_I2C": "m",
     "CONFIG_SND_SOC_CS40L26": "m",
 }
+
+xiaomi_nezha_config = {
+    # keep sorted
+    "CONFIG_FOCUS_RING_BRIDGE": "m",
+    "CONFIG_STMVL53L5": "m",
+}

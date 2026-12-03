@@ -11,6 +11,7 @@ build.config.msm.pandora
 build.config.msm.popsicle
 build.config.msm.myron
 build.config.msm.byron
+build.config.msm.nezha
 build.config.msm.seraph
 build.config.msm.seraph.vm
 build.config.msm.vienna
