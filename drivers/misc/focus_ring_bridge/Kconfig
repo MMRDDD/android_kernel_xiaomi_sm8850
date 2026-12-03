@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config FOCUS_RING_BRIDGE
+	tristate "Xiaomi focus ring bridge driver"
+	depends on OF && INPUT
+	help
+	  Support for the Xiaomi focus ring SMP2P-to-input bridge driver.

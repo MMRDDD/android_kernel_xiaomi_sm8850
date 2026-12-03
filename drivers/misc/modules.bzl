@@ -1,4 +1,5 @@
 load(":drivers/misc/dio_dma_mapper/modules.bzl", register_dio_dma_mapper = "register_modules")
+load(":drivers/misc/focus_ring_bridge/modules.bzl", register_focus_ring_bridge = "register_modules")
 load(":drivers/misc/isl97900_led/modules.bzl", register_isl97900_led = "register_modules")
 load(":drivers/misc/lkdtm/modules.bzl", register_lkdtm = "register_modules")
 load(":drivers/misc/hwid/modules.bzl", register_hwid = "register_modules")
@@ -10,6 +11,7 @@ def register_modules(registry):
     register_miev(registry)
     register_isl97900_led(registry)
     register_dio_dma_mapper(registry)
+    register_focus_ring_bridge(registry)
 
     registry.register(
         name = "drivers/misc/qseecom_proxy",
