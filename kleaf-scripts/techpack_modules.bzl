@@ -69,6 +69,12 @@ def define_techpack_modules(target, msm_target, variant, arch = None):
         "//{}/nxp/opensource/driver:{}_nxp-nci".format(SOC_MODULES_REPO_PATH, arch_target),
     ]
 
+    if msm_target == "pudding":
+        techpack_targets.extend([
+            "//{}/st/opensource/driver:{}_stm_nfc_i2c".format(SOC_MODULES_REPO_PATH, arch_target),
+            "//{}/st/opensource/eSE-driver:{}_stm_st54se_gpio".format(SOC_MODULES_REPO_PATH, arch_target),
+        ])
+
     # 1. Define how files are packaged (permissions + flattening)
     pkg_files(
         name = "{}_all_vendor_module_dist_files".format(target),
