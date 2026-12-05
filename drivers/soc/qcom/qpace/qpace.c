@@ -1566,9 +1566,8 @@ static inline int qpace_register_ioremap(struct device *dev)
 	return 0;
 }
 
-static int qpace_init(void)
+static void qpace_program_hardware(void)
 {
-	int ret;
 	u32 reg_val;
 
 	/* Select CPU SCID for our system cache slice */
@@ -1593,7 +1592,13 @@ static int qpace_init(void)
 				 reg_val);
 
 	program_urg_command_contexts();
+}
 
+static int qpace_init(void)
+{
+	int ret;
+
+	qpace_program_hardware();
 	ret = init_transfer_rings();
 	if (ret)
 		return ret;
@@ -1746,9 +1751,19 @@ static int qpace_resume(struct device *dev)
 {
 	unsigned long flags;
 
+	mutex_lock(&qpace_ref_lock);
+	if (!QPACE_READ_GEN_CORE_REG(QPACE_CORE_OPER_CORE_READY_OFFSET) &&
+	    !_qpace_power_on()) {
+		mutex_unlock(&qpace_ref_lock);
+		dev_err(dev, "QPaCE did not start after resume\n");
+		return -EIO;
+	}
+
+	qpace_program_hardware();
 	spin_lock_irqsave(&qpace_state_lock, flags);
 	WRITE_ONCE(qpace_suspended, false);
 	spin_unlock_irqrestore(&qpace_state_lock, flags);
+	mutex_unlock(&qpace_ref_lock);
 	return 0;
 }
 
