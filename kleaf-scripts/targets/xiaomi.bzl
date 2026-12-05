@@ -8,6 +8,10 @@ load(":target_variants.bzl", "xiaomi_targets")
 
 _XIAOMI_TARGET_EXTRA_CONFIGS = {
     "popsicle": xiaomi_cs40l26_config,
+    "pudding": {
+        "CONFIG_CRYPTO_ZSTDP": "m",
+        "CONFIG_ZSMALLOC_CHAIN_SIZE": "16",
+    },
 }
 
 def define_xiaomi_targets():
