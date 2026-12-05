@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config CRYPTO_ZSTDP
+	tristate "Zstd page compression preset"
+	depends on CRYPTO
+	select CRYPTO_ALGAPI
+	help
+	  Register the Zstandard page-compression preset used by Pudding zram.
+	  The implementation carries its own Zstd library and emits standard
+	  Zstandard frames.
