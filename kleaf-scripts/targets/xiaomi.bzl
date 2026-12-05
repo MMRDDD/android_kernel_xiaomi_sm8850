@@ -10,6 +10,10 @@ _XIAOMI_TARGET_EXTRA_CONFIGS = {
     "athens": xiaomi_athens_config,
     "nezha": xiaomi_nezha_config,
     "popsicle": xiaomi_cs40l26_config,
+    "pudding": {
+        "CONFIG_CRYPTO_ZSTDP": "m",
+        "CONFIG_ZSMALLOC_CHAIN_SIZE": "16",
+    },
     "songyuan": xiaomi_songyuan_config,
 }
 
