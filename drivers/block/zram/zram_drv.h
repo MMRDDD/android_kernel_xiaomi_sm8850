@@ -55,6 +55,8 @@ enum zram_pageflags {
 	ZRAM_COMP_PRIORITY_BIT1, /* First bit of comp priority index */
 	ZRAM_COMP_PRIORITY_BIT2, /* Second bit of comp priority index */
 
+	ZRAM_QPACE,
+
 	__NR_ZRAM_PAGEFLAGS,
 };
 
@@ -127,6 +129,7 @@ struct zram {
 	 */
 	bool claim; /* Protected by disk->open_mutex */
 	bool qpace;
+	atomic_t qpace_pending;
 #ifdef CONFIG_ZRAM_WRITEBACK
 	struct file *backing_dev;
 	spinlock_t wb_limit_lock;
