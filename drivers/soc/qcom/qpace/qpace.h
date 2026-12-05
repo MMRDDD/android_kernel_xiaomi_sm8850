@@ -3,6 +3,8 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+struct page;
+
 struct qpace_transfer_descriptor {
 	uint64_t dst_addr;
 	uint64_t src_addr;
@@ -42,6 +44,7 @@ struct qpace_transfer_descriptor {
 };
 
 #define CYCLE_BIT_MASK BIT(30)
+#define QPACE_COMP_TOO_BIG 0x2
 struct qpace_event_descriptor {
 	uint64_t td_addr;
 	uint64_t out_addr;
@@ -62,6 +65,11 @@ struct qpace_event_descriptor {
 	uint32_t crc;
 
 	uint32_t reserved;
+};
+
+struct qpace_compress_request {
+	struct page *input_page;
+	struct page *output_page;
 };
 
 enum ring_vals {
@@ -111,6 +119,9 @@ int qpace_urgent_decompress(phys_addr_t input_addr,
 			    phys_addr_t output_addr,
 			    size_t input_size);
 
+/* Decompress through driver-owned aligned pages so timeout cannot DMA to caller memory. */
+int qpace_decompress_page(const void *src, unsigned int len, void *dst);
+
 /*
  * qpace_queue_copy() - queue a copy operation
  * @tr_num: The transfer ring to queue the request to
@@ -133,6 +144,14 @@ int qpace_queue_copy(int tr_num, phys_addr_t src_addr,
  */
 int qpace_queue_compress(int tr_num, phys_addr_t src_addr,
 			  phys_addr_t dst_addr);
+
+/*
+ * 获取输入和输出页的引用，将整批请求写入传输环。
+ * 成功时返回首个描述符索引，失败时保留调用前的队列状态。
+ */
+int qpace_queue_compress_batch(int tr_num,
+			       const struct qpace_compress_request *requests,
+			       unsigned int count);
 
 /*
  * qpace_check_compress_err() - check a compression result
@@ -164,7 +183,7 @@ size_t qpace_trigger_tr(int tr_num);
  * Wait for there to be a completion event for the event ring corresponding to the
  * transfer ring @tr_num. Can be sleeping or non-sleeping based on @no_sleep.
  */
-void qpace_wait_for_tr_consumption(int tr_num, size_t nr_trigger, bool no_sleep);
+int qpace_wait_for_tr_consumption(int tr_num, size_t nr_trigger, bool no_sleep);
 
 /*
  * qpace_consume_er() - process completed event descriptors in the event ring @er_num
@@ -196,10 +215,16 @@ bool is_qpace_dev_available(void);
  */
 void get_qpace(void);
 
+int qpace_try_get(void);
+
 /*
  * put_qpace() - Drop the reference obtained by get_qpace().
  */
 void put_qpace(void);
+
+bool qpace_write_ready(void);
+
+void qpace_drain_late(int tr_num);
 
 #else /* CONFIG_QTI_PAGE_COMPRESSION_ENGINE */
 
@@ -222,6 +247,12 @@ static inline int qpace_urgent_decompress(phys_addr_t input_addr,
 	return -EINVAL;
 }
 
+static inline int qpace_decompress_page(const void *src, unsigned int len,
+					void *dst)
+{
+	return -ENODEV;
+}
+
 static inline int qpace_queue_copy(int tr_num, phys_addr_t src_addr,
 				    phys_addr_t dst_addr, size_t copy_size)
 {
@@ -234,6 +265,13 @@ static inline int qpace_queue_compress(int tr_num, phys_addr_t src_addr,
 	return -EINVAL;
 }
 
+static inline int qpace_queue_compress_batch(int tr_num,
+					     const struct qpace_compress_request *requests,
+					     unsigned int count)
+{
+	return -ENODEV;
+}
+
 static inline bool qpace_check_compress_err(struct qpace_event_descriptor *ed)
 {
 	return false;
@@ -244,9 +282,10 @@ static inline size_t qpace_trigger_tr(int tr_num)
 	return 0;
 }
 
-static inline void qpace_wait_for_tr_consumption(int tr_num, size_t nr_trigger, bool no_sleep)
+static inline int qpace_wait_for_tr_consumption(int tr_num, size_t nr_trigger,
+					       bool no_sleep)
 {
-
+	return -ENODEV;
 }
 
 static inline int qpace_consume_er(int er_num,
@@ -256,14 +295,28 @@ static inline int qpace_consume_er(int er_num,
 	return 0;
 }
 
-void get_qpace(void)
+static inline void get_qpace(void)
 {
 
 }
 
-void put_qpace(void)
+static inline int qpace_try_get(void)
+{
+	return -ENODEV;
+}
+
+static inline void put_qpace(void)
 {
 
+}
+
+static inline bool qpace_write_ready(void)
+{
+	return false;
+}
+
+static inline void qpace_drain_late(int tr_num)
+{
 }
 
 #endif
