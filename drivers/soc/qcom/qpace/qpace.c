@@ -14,9 +14,12 @@
 #include <linux/cpu.h>
 #include <linux/interconnect.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/iopoll.h>
 #include <linux/suspend.h>
+#include <linux/highmem.h>
+#include <linux/workqueue.h>
 #include <dt-bindings/interconnect/qcom,icc.h>
 
 #include "qpace-constants.h"
@@ -95,8 +98,66 @@ static bool qpace_suspended;
 static struct icc_path *qpace_interconnect;
 static struct device *qpace_dev;
 static struct dev_pm_qos_request qos_req;
+static DEFINE_SPINLOCK(qpace_state_lock);
+static unsigned int active_urgent;
+static unsigned int active_rings;
+static bool qpace_write_faulted;
+static bool qpace_ring_faulted[NUM_RINGS];
 DEFINE_STATIC_KEY_FALSE(qpace_drv_probed);
 EXPORT_SYMBOL_GPL(qpace_drv_probed);
+
+struct qpace_urgent_context {
+	struct page *input_page;
+	struct page *output_page;
+	bool busy;
+	bool poisoned;
+};
+
+static DEFINE_RAW_SPINLOCK(qpace_urgent_lock);
+static struct qpace_urgent_context
+	qpace_urgent_contexts[NUM_TRS_ERS_URG_CMD_REGS];
+
+struct qpace_late_reaper {
+	struct delayed_work work;
+	int ring_num;
+	bool draining;
+};
+
+static struct qpace_late_reaper qpace_late_reapers[NUM_RINGS];
+
+static void qpace_free_urgent_pages(void *unused)
+{
+	for (int i = 0; i < ARRAY_SIZE(qpace_urgent_contexts); i++) {
+		struct qpace_urgent_context *context = &qpace_urgent_contexts[i];
+
+		if (context->input_page) {
+			__free_page(context->input_page);
+		}
+		if (context->output_page) {
+			__free_page(context->output_page);
+		}
+		memset(context, 0, sizeof(*context));
+	}
+}
+
+static int qpace_alloc_urgent_pages(struct device *dev)
+{
+	int ret = devm_add_action_or_reset(dev, qpace_free_urgent_pages, NULL);
+
+	if (ret) {
+		return ret;
+	}
+	for (int i = 0; i < ARRAY_SIZE(qpace_urgent_contexts); i++) {
+		struct qpace_urgent_context *context = &qpace_urgent_contexts[i];
+
+		context->input_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		context->output_page = alloc_page(GFP_KERNEL);
+		if (!context->input_page || !context->output_page) {
+			return -ENOMEM;
+		}
+	}
+	return 0;
+}
 
 /*
  * =============================================================================
@@ -183,15 +244,15 @@ static void program_urg_command_contexts(void)
  * =============================================================================
  */
 
-static inline u32 qpace_urgent_command_trigger(phys_addr_t input_addr,
+static inline int qpace_urgent_command_trigger(phys_addr_t input_addr,
 					       phys_addr_t output_addr,
 					       int urg_reg_num,
-					       enum urg_reg_cxts command)
+					       enum urg_reg_cxts command,
+					       u32 *stat_reg)
 {
 	void *td_dst_src_reg = qpace_urg_regs + (urg_reg_num * QPACE_REG_PAGE_SIZE) +
 			       QPACE_URG_CMD_0_TD_DST_ADDR_L_CFG_CNTXT_OFFSET;
 	u64 urg_addr_field_lower, urg_addr_field_upper;
-	u32 stat_reg;
 	unsigned long ret;
 
 	urg_addr_field_lower = FIELD_PREP(URG_CMD_0_TD_DST_ADDR_L__CMD_CFG_CNTXT,
@@ -208,14 +269,143 @@ static inline u32 qpace_urgent_command_trigger(phys_addr_t input_addr,
 	: : "r" (urg_addr_field_lower), "r" (urg_addr_field_upper), "r" (td_dst_src_reg)
 	: "memory");
 
-	ret = read_poll_timeout_atomic(QPACE_READ_URG_CMD_REG, stat_reg,
-		FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, stat_reg) != OP_URG_ONGOING, 1,
+	ret = read_poll_timeout_atomic(QPACE_READ_URG_CMD_REG, *stat_reg,
+		FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, *stat_reg) != OP_URG_ONGOING, 1,
 		100 * USEC_PER_MSEC, false, urg_reg_num, QPACE_URG_CMD_0_ED_STAT_OFFSET);
-	/* Return -ETIMEDOUT on timeout */
-	if (ret)
-		panic("QPace urgent cmd timeout\n");
+	return ret ? -ETIMEDOUT : 0;
+}
 
-	return stat_reg;
+static int qpace_urgent_begin(struct qpace_urgent_context **context)
+{
+	struct qpace_urgent_context *selected = NULL;
+	unsigned long flags;
+	int ret = -EBUSY;
+
+	if (!static_branch_unlikely(&qpace_drv_probed))
+		return -ENODEV;
+
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	if (qpace_suspended) {
+		spin_unlock_irqrestore(&qpace_state_lock, flags);
+		return -EBUSY;
+	}
+	if (!active_urgent++ && !active_rings) {
+		pm_stay_awake(qpace_dev);
+	}
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
+
+	raw_spin_lock_irqsave(&qpace_urgent_lock, flags);
+	for (int i = 0; i < ARRAY_SIZE(qpace_urgent_contexts); i++) {
+		unsigned int slot = (raw_smp_processor_id() + i) %
+				    ARRAY_SIZE(qpace_urgent_contexts);
+		struct qpace_urgent_context *candidate = &qpace_urgent_contexts[slot];
+
+		if (!candidate->busy && !candidate->poisoned) {
+			candidate->busy = true;
+			selected = candidate;
+			ret = 0;
+			break;
+		}
+	}
+	raw_spin_unlock_irqrestore(&qpace_urgent_lock, flags);
+
+	if (!selected) {
+		spin_lock_irqsave(&qpace_state_lock, flags);
+		if (!--active_urgent && !active_rings) {
+			pm_relax(qpace_dev);
+		}
+		spin_unlock_irqrestore(&qpace_state_lock, flags);
+		return ret;
+	}
+
+	*context = selected;
+	return 0;
+}
+
+static void qpace_urgent_end(struct qpace_urgent_context *context,
+			     bool poison_context)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&qpace_urgent_lock, flags);
+	if (poison_context)
+		context->poisoned = true;
+	context->busy = false;
+	raw_spin_unlock_irqrestore(&qpace_urgent_lock, flags);
+
+	if (poison_context) {
+		/* 硬件可能继续访问暂存页，保留页和活动引用直至重启。 */
+		__module_get(THIS_MODULE);
+		return;
+	}
+
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	if (!--active_urgent && !active_rings) {
+		pm_relax(qpace_dev);
+	}
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
+}
+
+static void qpace_mark_write_fault(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	WRITE_ONCE(qpace_write_faulted, true);
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
+}
+
+static int qpace_urgent_page(const void *src, unsigned int input_size,
+			     void *dst, enum urg_reg_cxts command)
+{
+	struct qpace_urgent_context *context;
+	phys_addr_t input_addr, output_addr;
+	u32 status;
+	unsigned int output_size;
+	int ret;
+
+	if (!src || !dst || !input_size || input_size > PAGE_SIZE)
+		return -EINVAL;
+
+	ret = qpace_urgent_begin(&context);
+	if (ret)
+		return ret;
+
+	memcpy(page_address(context->input_page), src, input_size);
+	input_addr = page_to_phys(context->input_page);
+	output_addr = page_to_phys(context->output_page);
+
+	ret = qpace_urgent_command_trigger(input_addr, output_addr,
+					   context - qpace_urgent_contexts,
+					   command, &status);
+	if (ret) {
+		qpace_mark_write_fault();
+		qpace_urgent_end(context, true);
+		return ret;
+	}
+
+	if (FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, status) != OP_OK) {
+		unsigned int code = FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, status);
+
+		if (code == OP_BUS_ERROR || code == OP_TIMED_OUT)
+			qpace_mark_write_fault();
+		qpace_urgent_end(context, false);
+		return -EIO;
+	}
+
+	output_size = FIELD_GET(URG_CMD_0_ED_STAT_SIZE, status);
+	if (command == URG_DECOMP_CNTXT && output_size != PAGE_SIZE) {
+		qpace_urgent_end(context, false);
+		return -EIO;
+	}
+	if (!output_size || output_size > PAGE_SIZE) {
+		qpace_urgent_end(context, false);
+		return -EIO;
+	}
+
+	memcpy(dst, page_address(context->output_page), output_size);
+	qpace_urgent_end(context, false);
+	return output_size;
 }
 
 /*
@@ -230,23 +420,23 @@ static inline u32 qpace_urgent_command_trigger(phys_addr_t input_addr,
  */
 int qpace_urgent_compress(phys_addr_t input_addr, phys_addr_t output_addr)
 {
-	/* We have 8 cores and 8 urgent command registers */
-	int urg_reg_num;
-	u32 stat_reg, stat_reg_val;
+	struct page *input_page, *output_page;
+	void *input, *output;
+	int ret;
 
-	urg_reg_num = get_cpu();
-	stat_reg = qpace_urgent_command_trigger(input_addr, output_addr, urg_reg_num,
-						URG_COMP_CNTXT);
-	put_cpu();
-
-	stat_reg_val = FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, stat_reg);
-	if (stat_reg_val != OP_OK) {
-		pr_err("%s: register %d failed with %u\n",
-		       __func__, urg_reg_num, stat_reg_val);
+	if (!IS_ALIGNED(input_addr, PAGE_SIZE) ||
+	    !IS_ALIGNED(output_addr, PAGE_SIZE) ||
+	    !pfn_valid(PHYS_PFN(input_addr)) || !pfn_valid(PHYS_PFN(output_addr)))
 		return -EINVAL;
-	}
 
-	return FIELD_GET(URG_CMD_0_ED_STAT_SIZE, stat_reg);
+	input_page = pfn_to_page(PHYS_PFN(input_addr));
+	output_page = pfn_to_page(PHYS_PFN(output_addr));
+	input = kmap_local_page(input_page);
+	output = kmap_local_page(output_page);
+	ret = qpace_urgent_page(input, PAGE_SIZE, output, URG_COMP_CNTXT);
+	kunmap_local(output);
+	kunmap_local(input);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(qpace_urgent_compress);
 
@@ -267,35 +457,41 @@ int qpace_urgent_decompress(phys_addr_t input_addr,
 			    phys_addr_t output_addr,
 			    size_t input_size)
 {
-	/* We have 8 cores and 8 urgent command registers */
-	int urg_reg_num;
-	u32 stat_reg, stat_reg_val;
+	struct page *input_page, *output_page;
+	void *input, *output;
+	unsigned long offset = offset_in_page(input_addr);
+	int ret;
 
-	trace_start_qpace_urgent_decompress((void *) input_addr,
-		(void *) output_addr, input_size);
-
-	urg_reg_num = get_cpu();
-	stat_reg = qpace_urgent_command_trigger(input_addr, output_addr, urg_reg_num,
-						URG_DECOMP_CNTXT);
-	put_cpu();
-
-	stat_reg_val = FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, stat_reg);
-	if (stat_reg_val != OP_OK) {
-		pr_err("%s: register %d failed with %u\n",
-		       __func__, urg_reg_num, stat_reg_val);
-
-		trace_end_qpace_urgent_decompress((void *) input_addr,
-			(void *) output_addr, input_size, stat_reg_val);
-
+	if (!input_size || input_size > PAGE_SIZE || offset + input_size > PAGE_SIZE ||
+	    !IS_ALIGNED(output_addr, PAGE_SIZE) ||
+	    !pfn_valid(PHYS_PFN(input_addr)) || !pfn_valid(PHYS_PFN(output_addr)))
 		return -EINVAL;
-	}
 
-	trace_end_qpace_urgent_decompress((void *) input_addr,
-		(void *) output_addr, input_size, stat_reg_val);
-
-	return FIELD_GET(URG_CMD_0_ED_STAT_SIZE, stat_reg);
+	input_page = pfn_to_page(PHYS_PFN(input_addr));
+	output_page = pfn_to_page(PHYS_PFN(output_addr));
+	input = kmap_local_page(input_page);
+	output = kmap_local_page(output_page);
+	trace_start_qpace_urgent_decompress((void *)input_addr,
+					    (void *)output_addr, input_size);
+	ret = qpace_urgent_page(input + offset, input_size, output, URG_DECOMP_CNTXT);
+	trace_end_qpace_urgent_decompress((void *)input_addr,
+					  (void *)output_addr, input_size, ret);
+	kunmap_local(output);
+	kunmap_local(input);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(qpace_urgent_decompress);
+
+int qpace_decompress_page(const void *src, unsigned int len, void *dst)
+{
+	int ret;
+
+	trace_start_qpace_urgent_decompress((void *)src, dst, len);
+	ret = qpace_urgent_page(src, len, dst, URG_DECOMP_CNTXT);
+	trace_end_qpace_urgent_decompress((void *)src, dst, len, ret);
+	return ret == PAGE_SIZE ? 0 : ret < 0 ? ret : -EIO;
+}
+EXPORT_SYMBOL_GPL(qpace_decompress_page);
 
 /*
  * =============================================================================
@@ -310,6 +506,9 @@ struct transfer_ring {
 	struct qpace_transfer_descriptor *hw_write_ptr;
 
 	size_t item_count;
+	bool submitted;
+	struct page *input_pages[DESCRIPTORS_PER_RING];
+	struct page *output_pages[DESCRIPTORS_PER_RING];
 };
 
 struct event_ring {
@@ -406,7 +605,6 @@ static int init_transfer_rings(void)
 				 GFP_KERNEL | __GFP_ZERO);
 	if (!tr_rings)
 		return -ENOMEM;
-pr_err("transfer rings initialized\n");
 	for (int tr_num = 0; tr_num < NUM_RINGS; tr_num++) {
 		ret = init_transfer_ring(tr_num, false);
 		if (ret) {
@@ -521,29 +719,44 @@ static int init_event_rings(void)
 }
 
 static DEFINE_MUTEX(qpace_ref_lock);
-static int active_rings;
-
 static bool rings_inited_since_activation[NUM_RINGS];
 
 static void _get_qpace(void)
 {
+	unsigned long flags;
+	bool first_ring;
+
 	lockdep_assert_held(&qpace_ref_lock);
-	if (!active_rings) {
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	first_ring = !active_rings++;
+	if (first_ring && !active_urgent) {
 		pm_stay_awake(qpace_dev);
+	}
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
+
+	if (first_ring) {
 		dev_pm_qos_update_request(&qos_req, 300);
 	}
-	active_rings++;
 }
 
 static void _put_qpace(void)
 {
+	unsigned long flags;
+	bool last_ring;
+
 	lockdep_assert_held(&qpace_ref_lock);
-	active_rings--;
-	if (!active_rings) {
-		dev_pm_qos_update_request(&qos_req, PM_QOS_RESUME_LATENCY_DEFAULT_VALUE);
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	last_ring = !--active_rings;
+	if (last_ring && !active_urgent) {
 		pm_relax(qpace_dev);
-		for (int i = 0; i < ARRAY_SIZE(rings_inited_since_activation); i++)
+	}
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
+
+	if (last_ring) {
+		dev_pm_qos_update_request(&qos_req, PM_QOS_RESUME_LATENCY_DEFAULT_VALUE);
+		for (int i = 0; i < ARRAY_SIZE(rings_inited_since_activation); i++) {
 			rings_inited_since_activation[i] = false;
+		}
 	}
 }
 
@@ -563,6 +776,40 @@ void put_qpace(void)
 }
 EXPORT_SYMBOL_GPL(put_qpace);
 
+int qpace_try_get(void)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	if (!static_branch_unlikely(&qpace_drv_probed))
+		return -ENODEV;
+
+	mutex_lock(&qpace_ref_lock);
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	if (qpace_suspended) {
+		ret = -EBUSY;
+	} else if (qpace_write_faulted || qpace_ring_faulted[COMPRESS_RING]) {
+		ret = -EIO;
+	}
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
+	if (!ret)
+		_get_qpace();
+	mutex_unlock(&qpace_ref_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qpace_try_get);
+
+bool qpace_write_ready(void)
+{
+	if (!static_branch_unlikely(&qpace_drv_probed))
+		return false;
+
+	return !READ_ONCE(qpace_suspended) && !READ_ONCE(qpace_write_faulted) &&
+		!READ_ONCE(qpace_ring_faulted[COMPRESS_RING]);
+}
+EXPORT_SYMBOL_GPL(qpace_write_ready);
+
 /*
  * get_ring() - prepare a given ring for usage and ref count its usage
  * @ring_num: the ring we want to use
@@ -576,29 +823,45 @@ EXPORT_SYMBOL_GPL(put_qpace);
  */
 static int get_ring(int ring_num)
 {
-	struct transfer_ring *tr = &tr_rings[ring_num];
+	struct transfer_ring *tr;
+	unsigned long flags;
+	int ret = 0;
+
+	if (ring_num < 0 || ring_num >= NUM_RINGS)
+		return -EINVAL;
+	if (!static_branch_unlikely(&qpace_drv_probed))
+		return -ENODEV;
+
+	tr = &tr_rings[ring_num];
 
 	/* protect active_rings and qpace_suspended */
 	mutex_lock(&qpace_ref_lock);
-
-	if (qpace_suspended) {
-		mutex_unlock(&qpace_ref_lock);
-		return -EBUSY;
-	}
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	if (qpace_suspended || qpace_ring_faulted[ring_num])
+		ret = -EBUSY;
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
+	if (ret)
+		goto out_unlock;
 
 	if (!tr->item_count) {
 		_get_qpace();
 
 		if (!rings_inited_since_activation[ring_num]) {
+			ret = init_event_ring(ring_num, true);
+			if (!ret)
+				ret = init_transfer_ring(ring_num, true);
+			if (ret) {
+				_put_qpace();
+				goto out_unlock;
+			}
 			rings_inited_since_activation[ring_num] = true;
-			init_event_ring(ring_num, true);
-			init_transfer_ring(ring_num, true);
 		}
 	}
 	tr->item_count++;
 
+out_unlock:
 	mutex_unlock(&qpace_ref_lock);
-	return 0;
+	return ret;
 }
 
 /*
@@ -618,8 +881,10 @@ static void put_ring(int ring_num, int  n_consumed_entries)
 	mutex_lock(&qpace_ref_lock);
 	tr->item_count -= n_consumed_entries;
 
-	if (!tr->item_count)
+	if (!tr->item_count) {
+		tr->submitted = false;
 		_put_qpace();
+	}
 
 	mutex_unlock(&qpace_ref_lock);
 }
@@ -649,14 +914,18 @@ static inline void transfer_ring_increment(struct transfer_ring *ring)
  */
 int qpace_queue_copy(int tr_num, phys_addr_t src_addr, phys_addr_t dst_addr, size_t copy_size)
 {
-	struct transfer_ring *ring = &tr_rings[tr_num];
+	struct transfer_ring *ring;
 	struct qpace_transfer_descriptor *td;
 	int ret;
 
+	if (tr_num != COPY_RING) {
+		return -EINVAL;
+	}
 	ret = get_ring(tr_num);
 	if (ret)
 		return ret;
 
+	ring = &tr_rings[tr_num];
 	td = ring->hw_write_ptr;
 
 	td->src_addr = src_addr;
@@ -674,6 +943,7 @@ int qpace_queue_copy(int tr_num, phys_addr_t src_addr, phys_addr_t dst_addr, siz
 
 	/* We pair each transfer ring with a unique event ring */
 	td->event_ring_id = tr_num;
+	td->bei = 1;
 	ret = ring->hw_write_ptr - ring->ring_buffer_start;
 	transfer_ring_increment(ring);
 
@@ -691,53 +961,108 @@ EXPORT_SYMBOL_GPL(qpace_queue_copy);
  */
 int qpace_queue_compress(int tr_num, phys_addr_t src_addr, phys_addr_t dst_addr)
 {
-	struct transfer_ring *ring = &tr_rings[tr_num];
-	struct qpace_transfer_descriptor *td;
-	int ret;
+	struct qpace_compress_request request;
 
-	ret = get_ring(tr_num);
-	if (ret)
-		return ret;
+	if (tr_num != COMPRESS_RING ||
+	    !IS_ALIGNED(src_addr, PAGE_SIZE) ||
+	    !IS_ALIGNED(dst_addr, PAGE_SIZE) ||
+	    !pfn_valid(PHYS_PFN(src_addr)) || !pfn_valid(PHYS_PFN(dst_addr)))
+		return -EINVAL;
 
-	td = ring->hw_write_ptr;
+	request.input_page = pfn_to_page(PHYS_PFN(src_addr));
+	request.output_page = pfn_to_page(PHYS_PFN(dst_addr));
 
-	td->src_addr = src_addr;
-	td->dst_addr = dst_addr;
-
-	td->size = (PAGE_SIZE) - 1;
-	td->operation = COMP;
-
-	/* Cache accesses in the system cache during compression */
-	td->wa = 1;
-
-	/* Leave page count as order 0 */
-
-	/* Use default SIDs */
-
-	/* We pair each transfer ring with a single event ring */
-	td->event_ring_id = tr_num;
-
-	ret = ring->hw_write_ptr - ring->ring_buffer_start;
-
-	transfer_ring_increment(ring);
-
-	return ret;
+	return qpace_queue_compress_batch(tr_num, &request, 1);
 }
 EXPORT_SYMBOL_GPL(qpace_queue_compress);
 
+int qpace_queue_compress_batch(int tr_num,
+			       const struct qpace_compress_request *requests,
+			       unsigned int count)
+{
+	struct transfer_ring *ring;
+	unsigned long flags;
+	int first_slot, ret = 0;
+
+	if (tr_num != COMPRESS_RING || !requests || !count ||
+	    count > DESCRIPTORS_PER_RING - 1)
+		return -EINVAL;
+	if (!static_branch_unlikely(&qpace_drv_probed))
+		return -ENODEV;
+
+	for (unsigned int i = 0; i < count; i++)
+		if (!requests[i].input_page || !requests[i].output_page)
+			return -EINVAL;
+
+	ring = &tr_rings[tr_num];
+	mutex_lock(&qpace_ref_lock);
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	if (qpace_suspended)
+		ret = -EBUSY;
+	else if (qpace_write_faulted || qpace_ring_faulted[tr_num])
+		ret = -EIO;
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
+	if (ret)
+		goto out_unlock;
+
+	if (ring->submitted || ring->item_count > DESCRIPTORS_PER_RING - 1 - count) {
+		ret = -ENOSPC;
+		goto out_unlock;
+	}
+
+	if (!ring->item_count) {
+		_get_qpace();
+		if (!rings_inited_since_activation[tr_num]) {
+			ret = init_event_ring(tr_num, true);
+			if (!ret)
+				ret = init_transfer_ring(tr_num, true);
+			if (ret) {
+				_put_qpace();
+				goto out_unlock;
+			}
+			rings_inited_since_activation[tr_num] = true;
+		}
+	}
+
+	first_slot = ring->hw_write_ptr - ring->ring_buffer_start;
+	for (unsigned int i = 0; i < count; i++) {
+		struct qpace_transfer_descriptor *td = ring->hw_write_ptr;
+		int slot = td - ring->ring_buffer_start;
+
+		get_page(requests[i].input_page);
+		get_page(requests[i].output_page);
+		ring->input_pages[slot] = requests[i].input_page;
+		ring->output_pages[slot] = requests[i].output_page;
+
+		td->src_addr = page_to_phys(requests[i].input_page);
+		td->dst_addr = page_to_phys(requests[i].output_page);
+		td->size = PAGE_SIZE - 1;
+		td->operation = COMP;
+		td->wa = 1;
+		td->event_ring_id = tr_num;
+		td->bei = 1;
+
+		transfer_ring_increment(ring);
+	}
+	ring->item_count += count;
+
+out_unlock:
+	mutex_unlock(&qpace_ref_lock);
+	return ret ? ret : first_slot;
+}
+EXPORT_SYMBOL_GPL(qpace_queue_compress_batch);
+
 /*
  * OP_BUS_ERROR and OP_TIMED_OUT should be critial error.
- * OP_COMP_TOO_BIG is not an error. We're settign threshold size to (PAGE_SIZE-1).
+ * QPACE_COMP_TOO_BIG reports that the page exceeded the descriptor size.
  * This typically occurs if the page is completely uncompressible. The logic then
  * goes to huge_class_size case, which is fine.
  */
 bool qpace_check_compress_err(struct qpace_event_descriptor *ed)
 {
-	if (ed->completion_code & (OP_BUS_ERROR | OP_TIMED_OUT))
-		return true;
-	else
-		return false;
+	return ed->completion_code != OP_OK && ed->completion_code != QPACE_COMP_TOO_BIG;
 }
+
 EXPORT_SYMBOL_GPL(qpace_check_compress_err);
 
 static inline void qpace_free_tr_entries(int tr_num, int n_consumed_entries)
@@ -749,9 +1074,6 @@ static inline void qpace_free_tr_entries(int tr_num, int n_consumed_entries)
 	int new_offset = (offset + n_consumed_entries) % DESCRIPTORS_PER_RING;
 
 	ring->hw_read_ptr = ring->ring_buffer_start + new_offset;
-
-	/* Reset BEI */
-	ring->hw_read_ptr->bei = 1;
 }
 
 static inline bool transfer_ring_is_empty(struct transfer_ring *ring)
@@ -788,8 +1110,10 @@ size_t qpace_trigger_tr(int tr_num)
 		last_processed_td = ring->hw_write_ptr - 1;
 
 	last_processed_td->bei = 0;
+	ring->submitted = true;
 
 	write_ptr_addr = virt_to_phys(ring->hw_write_ptr);
+	dma_wmb();
 
 	QPACE_WRITE_TR_REG(tr_num, QPACE_DMA_TR_MGR_0_WR_PTR_H_OFFSET,
 			   FIELD_GET(GENMASK(63, 32), write_ptr_addr));
@@ -815,35 +1139,35 @@ static inline bool read_last_cycle_bit(struct qpace_event_descriptor *ed)
  * Wait for there to be a completion event for the event ring corresponding to the
  * transfer ring @tr_num. Can be sleeping or non-sleeping based on @no_sleep.
  */
-void qpace_wait_for_tr_consumption(int tr_num, size_t nr_trigger, bool no_sleep)
+int qpace_wait_for_tr_consumption(int tr_num, size_t nr_trigger, bool no_sleep)
 {
-	struct event_ring *ev_ring = &ev_rings[tr_num];
+	struct event_ring *ev_ring;
 	struct qpace_event_descriptor *last_ed_to_consume;
-	unsigned long ret;
+	int ret;
 	bool last_cycle_bit, val;
-	/* single core: 0.52 GB/s @ SVS -> 7.69us/page */
 	unsigned long timeout_us = 100 * USEC_PER_MSEC;
 	size_t offset;
 
-	/* Validate nr_trigger to prevent underflow */
-	if (WARN_ON_ONCE(nr_trigger == 0 || nr_trigger > DESCRIPTORS_PER_RING)) {
-		pr_err("QPACE: Invalid nr_trigger=%zx\n", nr_trigger);
-		return;
-	}
+	if (tr_num < 0 || tr_num >= NUM_RINGS || !nr_trigger ||
+	    nr_trigger > DESCRIPTORS_PER_RING - 1)
+		return -EINVAL;
+	if (!static_branch_unlikely(&qpace_drv_probed))
+		return -ENODEV;
+	ev_ring = &ev_rings[tr_num];
 
 	if (!no_sleep) {
 		/* Returns 0 on timeout */
 		ret = wait_for_completion_timeout(&ev_rings[tr_num].ring_has_events,
 						usecs_to_jiffies(timeout_us));
 		if (!ret)
-			pr_err("QPACE: Timeout, fallback to poll\n");
+			pr_debug("QPACE: Interrupt timeout, checking event descriptor\n");
 	} else {
 		/* Return -ETIMEDOUT on timeout */
 		ret = read_poll_timeout_atomic(try_wait_for_completion,
 				val, val, 1, timeout_us, false,
 				&ev_rings[tr_num].ring_has_events);
 		if (ret)
-			pr_err("QPACE: Timeout, fallback to poll\n");
+			pr_debug("QPACE: Interrupt timeout, checking event descriptor\n");
 	}
 
 	/*
@@ -852,15 +1176,12 @@ void qpace_wait_for_tr_consumption(int tr_num, size_t nr_trigger, bool no_sleep)
 	 */
 	offset = ev_ring->hw_write_ptr - ev_ring->ring_buffer_start;
 	offset += nr_trigger - 1;
-
-	if (offset > DESCRIPTORS_PER_RING - 1) {
+	last_cycle_bit = ev_ring->cycle_bit;
+	if (offset >= DESCRIPTORS_PER_RING) {
 		last_cycle_bit = !ev_ring->cycle_bit;
-		last_ed_to_consume = ev_ring->ring_buffer_start + offset -
-					DESCRIPTORS_PER_RING;
-	} else {
-		last_cycle_bit = ev_ring->cycle_bit;
-		last_ed_to_consume = ev_ring->ring_buffer_start + offset;
+		offset %= DESCRIPTORS_PER_RING;
 	}
+	last_ed_to_consume = ev_ring->ring_buffer_start + offset;
 	pr_debug("nr_trigger: %zx last_offset: %zx  cycle_bit: %x\n",
 			nr_trigger, offset, last_cycle_bit);
 
@@ -868,10 +1189,14 @@ void qpace_wait_for_tr_consumption(int tr_num, size_t nr_trigger, bool no_sleep)
 	 * Check the last_ed_to_consume to see if it has been created yet. If not,
 	 * treat the interrupt as spurious and wait for another one.
 	 */
-	ret = read_poll_timeout(read_last_cycle_bit, val, val == last_cycle_bit,
-			8, timeout_us, false, last_ed_to_consume);
-	if (ret)
-		panic("QPACE: Timeout of polling ed cycle_bit, panic\n");
+	if (no_sleep) {
+		ret = read_poll_timeout_atomic(read_last_cycle_bit, val, val == last_cycle_bit,
+					       8, timeout_us, false, last_ed_to_consume);
+	} else {
+		ret = read_poll_timeout(read_last_cycle_bit, val, val == last_cycle_bit,
+					8, timeout_us, false, last_ed_to_consume);
+	}
+	return ret ? -ETIMEDOUT : 0;
 }
 EXPORT_SYMBOL_GPL(qpace_wait_for_tr_consumption);
 
@@ -896,78 +1221,128 @@ static inline void qpace_free_er_entries(int er_num, int n_consumed_entries)
 	put_ring(er_num, n_consumed_entries);
 }
 
-static inline void consume_ed(struct qpace_event_descriptor *ed, int ed_index,
-			      process_ed_fn success_handler,
-			      process_ed_fn fail_handler)
+int qpace_consume_er(int er_num, process_ed_fn success_handler,
+		     process_ed_fn fail_handler, bool consume)
 {
-	if (ed->completion_code == OP_OK)
-		success_handler(ed, ed_index);
-	else
-		fail_handler(ed, ed_index);
-}
+	struct event_ring *ring;
+	struct transfer_ring *tr;
+	struct qpace_event_descriptor *ed;
+	phys_addr_t tr_base;
+	unsigned int count = 0;
+	bool cycle;
 
-static inline struct qpace_event_descriptor *event_ring_increment(struct event_ring *ring)
-{
-	struct qpace_event_descriptor *prev_rd_ptr = ring->hw_read_ptr;
-
-	if (ring->hw_read_ptr == ring->ring_buffer_start + DESCRIPTORS_PER_RING - 1)
-		ring->hw_read_ptr = ring->ring_buffer_start;
-	else
-		ring->hw_read_ptr++;
-
-	return prev_rd_ptr;
-}
-
-int qpace_consume_er(int er_num,
-		     process_ed_fn success_handler,
-		     process_ed_fn fail_handler,
-			 bool consume)
-{
-	struct event_ring *ring = &ev_rings[er_num];
-	struct qpace_event_descriptor *ed, *old_rd_ptr;
-	int ed_offset;
-	int n_consumed_entries = 0;
-	bool orig_cycle_bit = ring->cycle_bit;
-
-	/*
-	 * The read pointer indicates the last ED processed by SW, so we
-	 * increment the read pointer by one to get the first new ED.
-	 */
-	old_rd_ptr = event_ring_increment(ring);
-
-	/* Initialize loop iterator */
-	ed = ring->hw_read_ptr;
-
-loop_again:
-	/* Unrolled ring buffer loop */
-	for (; ed < ring->ring_buffer_start + DESCRIPTORS_PER_RING &&
-	     ed->cycle_bit == ring->cycle_bit;
-	     ed++, n_consumed_entries++) {
-		ed_offset = ed - ring->ring_buffer_start;
-
-		/* Process the ED */
-		consume_ed(ed, ed_offset, success_handler, fail_handler);
+	if (er_num < 0 || er_num >= NUM_RINGS ||
+	    !static_branch_unlikely(&qpace_drv_probed)) {
+		return -ENODEV;
 	}
 
-	if (ed == ring->ring_buffer_start + DESCRIPTORS_PER_RING) {
-		/* Set ed to point to start,  */
-		ed = ring->ring_buffer_start;
-		ring->cycle_bit = !ring->cycle_bit;
-		goto loop_again;
+	ring = &ev_rings[er_num];
+	tr = &tr_rings[er_num];
+	ed = ring->hw_write_ptr;
+	cycle = ring->cycle_bit;
+	tr_base = virt_to_phys(tr->ring_buffer_start);
+
+	while (count < READ_ONCE(tr->item_count) && read_last_cycle_bit(ed) == cycle) {
+		phys_addr_t td_offset;
+		process_ed_fn handler;
+		unsigned int slot;
+
+		/* 观察到循环位后才可读取硬件发布的描述符和输出。 */
+		dma_rmb();
+		if (er_num == COMPRESS_RING) {
+			td_offset = ed->td_addr - tr_base;
+			slot = td_offset / DESCRIPTOR_SIZE;
+			if (ed->tr_ring_id != er_num ||
+			    td_offset >= DESCRIPTORS_PER_RING * DESCRIPTOR_SIZE ||
+			    !IS_ALIGNED(td_offset, DESCRIPTOR_SIZE) ||
+			    !tr->input_pages[slot]) {
+				qpace_mark_write_fault();
+				pr_err_ratelimited("QPaCE: invalid completion TD for ring %d\n",
+						   er_num);
+				break;
+			}
+		} else {
+			slot = ed - ring->ring_buffer_start;
+		}
+
+		if (ed->completion_code == OP_BUS_ERROR ||
+		    ed->completion_code == OP_TIMED_OUT) {
+			qpace_mark_write_fault();
+		}
+		handler = ed->completion_code == OP_OK ? success_handler : fail_handler;
+		if (handler) {
+			handler(ed, slot);
+		}
+		if (consume && er_num == COMPRESS_RING) {
+			put_page(tr->input_pages[slot]);
+			put_page(tr->output_pages[slot]);
+			tr->input_pages[slot] = NULL;
+			tr->output_pages[slot] = NULL;
+		}
+
+		count++;
+		if (++ed == ring->ring_buffer_start + DESCRIPTORS_PER_RING) {
+			ed = ring->ring_buffer_start;
+			cycle = !cycle;
+		}
 	}
 
-	if (consume) {
+	if (consume && count) {
 		ring->hw_write_ptr = ed;
-		qpace_free_er_entries(er_num, n_consumed_entries);
-		qpace_free_tr_entries(er_num, n_consumed_entries);
-	} else {
-		ring->hw_read_ptr = old_rd_ptr;
-		ring->cycle_bit = orig_cycle_bit;
+		ring->cycle_bit = cycle;
+		qpace_free_tr_entries(er_num, count);
+		qpace_free_er_entries(er_num, count);
 	}
-
-	return n_consumed_entries;
+	return count;
 }
 EXPORT_SYMBOL_GPL(qpace_consume_er);
+
+static void qpace_reap_late(struct work_struct *work)
+{
+	struct qpace_late_reaper *reaper =
+		container_of(to_delayed_work(work), struct qpace_late_reaper, work);
+	int ring_num = reaper->ring_num;
+	unsigned long flags;
+
+	qpace_consume_er(ring_num, NULL, NULL, true);
+	mutex_lock(&qpace_ref_lock);
+	if (tr_rings[ring_num].item_count) {
+		schedule_delayed_work(&reaper->work, HZ);
+		mutex_unlock(&qpace_ref_lock);
+		return;
+	}
+
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	WRITE_ONCE(qpace_ring_faulted[ring_num], false);
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
+	reaper->draining = false;
+	mutex_unlock(&qpace_ref_lock);
+	module_put(THIS_MODULE);
+}
+
+void qpace_drain_late(int ring_num)
+{
+	struct qpace_late_reaper *reaper;
+	unsigned long flags;
+
+	if (ring_num < 0 || ring_num >= NUM_RINGS ||
+	    !static_branch_unlikely(&qpace_drv_probed)) {
+		return;
+	}
+
+	reaper = &qpace_late_reapers[ring_num];
+	mutex_lock(&qpace_ref_lock);
+	if (tr_rings[ring_num].item_count && !reaper->draining) {
+		spin_lock_irqsave(&qpace_state_lock, flags);
+		WRITE_ONCE(qpace_ring_faulted[ring_num], true);
+		spin_unlock_irqrestore(&qpace_state_lock, flags);
+		reaper->draining = true;
+		__module_get(THIS_MODULE);
+		schedule_delayed_work(&reaper->work, HZ);
+	}
+	mutex_unlock(&qpace_ref_lock);
+}
+EXPORT_SYMBOL_GPL(qpace_drain_late);
 
 /*
  * =============================================================================
@@ -985,23 +1360,25 @@ static irqreturn_t event_or_word_error_interrupt_handler(int irq, void *unused)
 {
 	u32 status_reg = QPACE_READ_GEN_CMD_REG(QPACE_COMMON_EE_DMA_ER_COMPL_STAT_OFFSET);
 
-	for (int er_num = 0; er_num < NUM_RINGS; er_num++)
+	for (int er_num = 0; er_num < NUM_RINGS; er_num++) {
 		if (status_reg & (1 << er_num)) {
-
-			/* re-enable interrupts for this event ring */
 			QPACE_WRITE_GEN_CMD_REG(QPACE_COMMON_EE_DMA_ER_COMPL_STAT_CLR_OFFSET,
-						1 << er_num);
-
+					       BIT(er_num));
 			complete(&ev_rings[er_num].ring_has_events);
-
-			goto exit;
 		}
+	}
 
 	if (status_reg & (COMMON_EE_DMA_ER_COMPL_S_DMA_ER_BUS_ERR_STAT |
-			  COMMON_EE_DMA_ER_COMPL_S_DMA_TR_BUS_ERR_STAT))
-		panic("%s: word error detected, unrecoverable\n", __func__);
+			  COMMON_EE_DMA_ER_COMPL_S_DMA_TR_BUS_ERR_STAT)) {
+		u32 tr_err = QPACE_READ_GEN_CMD_REG(QPACE_COMMON_EE_DMA_TR_BUS_ERR_STAT_OFFSET);
+		u32 er_err = QPACE_READ_GEN_CMD_REG(QPACE_COMMON_EE_DMA_ER_BUS_ERR_STAT_OFFSET);
 
-exit:
+		qpace_mark_write_fault();
+		pr_err_ratelimited("QPaCE: DMA bus error, TR=%#x ER=%#x\n", tr_err, er_err);
+		QPACE_WRITE_GEN_CMD_REG(QPACE_COMMON_EE_DMA_TR_BUS_ERR_STAT_CLR_OFFSET, tr_err);
+		QPACE_WRITE_GEN_CMD_REG(QPACE_COMMON_EE_DMA_ER_BUS_ERR_STAT_CLR_OFFSET, er_err);
+	}
+
 	return IRQ_HANDLED;
 }
 
@@ -1241,54 +1618,41 @@ enum QPACE_INTERRUPTS {
 static int qpace_register_interrupts(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	int irq, ret;
+	int ring_irq, urgent_irq, ret;
 
-	/* Ring and bus error interrupt */
-	irq = platform_get_irq(pdev, QPACE_IRQ_RING_AND_BUS_ERR);
-	if (irq < 0) {
-		dev_err(dev, "Failed to find urgent interrupt\n");
-		return irq;
+	ring_irq = platform_get_irq(pdev, QPACE_IRQ_RING_AND_BUS_ERR);
+	if (ring_irq < 0) {
+		return ring_irq;
+	}
+	urgent_irq = platform_get_irq(pdev, QPACE_IRQ_URGENT);
+	if (urgent_irq < 0) {
+		return urgent_irq;
 	}
 
-	ret = devm_request_irq(dev, irq, event_or_word_error_interrupt_handler,
+	ret = devm_request_irq(dev, ring_irq, event_or_word_error_interrupt_handler,
 			       0, "qpace-event-or-word-err-irq", NULL);
 	if (ret) {
-		dev_err(dev, "failed to request urgent interrupt\n");
 		return ret;
 	}
-
-	/* Urgent interrupt */
-	irq = platform_get_irq(pdev, QPACE_IRQ_URGENT);
-	if (irq < 0) {
-		dev_err(dev, "Failed to find urgent interrupt\n");
-		return irq;
-	}
-
-	ret = devm_request_irq(dev, irq, urgent_interrupt_handler,
+	ret = devm_request_irq(dev, urgent_irq, urgent_interrupt_handler,
 			       0, "qpace-urgent-irq", NULL);
 	if (ret) {
-		dev_err(dev, "failed to request urgent interrupt\n");
-		return ret;
+		devm_free_irq(dev, ring_irq, NULL);
 	}
-
-	return 0;
+	return ret;
 }
 
 bool is_qpace_dev_available(void)
 {
 	struct device_node *node;
 
-	node = of_find_node_by_name(NULL, "qcom,qpace");
-	if (!node) {
-		pr_warn("qpace: qpace device node not found\n");
-		return false;
+	for_each_compatible_node(node, NULL, "qcom,qpace") {
+		if (of_device_is_available(node)) {
+			of_node_put(node);
+			return true;
+		}
 	}
-	if (!of_device_is_available(node)) {
-		pr_warn("qpace: qpace device node not found\n");
-		of_node_put(node);
-		return false;
-	}
-	return true;
+	return false;
 }
 EXPORT_SYMBOL_GPL(is_qpace_dev_available);
 
@@ -1297,40 +1661,62 @@ static int qpace_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int ret;
 
-	ret = qpace_register_interrupts(pdev);
-	if (ret)
-		return ret;
+	if (!of_dma_is_coherent(dev->of_node) ||
+	    of_property_match_string(dev->of_node, "qcom,iommu-dma", "bypass") < 0) {
+		return dev_err_probe(dev, -EINVAL,
+				     "QPaCE requires coherent physical DMA addresses\n");
+	}
 
+	ret = qpace_alloc_urgent_pages(dev);
+	if (ret) {
+		return ret;
+	}
 	ret = qpace_register_ioremap(dev);
-	if (ret)
+	if (ret) {
 		return ret;
-
+	}
 	ret = qpace_power_on(dev);
-	if (ret)
+	if (ret) {
 		return ret;
-
+	}
 	ret = qpace_init();
-	if (ret)
+	if (ret) {
 		goto power_off;
+	}
+
+	for (int i = 0; i < NUM_RINGS; i++) {
+		qpace_late_reapers[i].ring_num = i;
+		INIT_DELAYED_WORK(&qpace_late_reapers[i].work, qpace_reap_late);
+	}
+	ret = qpace_register_interrupts(pdev);
+	if (ret) {
+		deinit_event_rings(NUM_RINGS);
+		deinit_transfer_rings(NUM_RINGS);
+		goto power_off;
+	}
 
 	qpace_dev = dev;
-	/*  initialization has been completed before other CPUs observe qpace_drv_probed */
+	/* 在其他 CPU 通过探测标志使用驱动前发布初始化结果。 */
 	smp_mb();
 	static_branch_enable(&qpace_drv_probed);
-
-	return ret;
+	return 0;
 
 power_off:
 	qpace_power_off(dev);
-
 	return ret;
 }
 
 static void qpace_remove(struct platform_device *pdev)
 {
+	static_branch_disable(&qpace_drv_probed);
+	for (int i = 0; i < NUM_RINGS; i++) {
+		cancel_delayed_work_sync(&qpace_late_reapers[i].work);
+	}
+	devm_free_irq(&pdev->dev, platform_get_irq(pdev, QPACE_IRQ_RING_AND_BUS_ERR), NULL);
+	devm_free_irq(&pdev->dev, platform_get_irq(pdev, QPACE_IRQ_URGENT), NULL);
+	qpace_power_off(&pdev->dev);
 	deinit_transfer_rings(NUM_RINGS);
 	deinit_event_rings(NUM_RINGS);
-	qpace_power_off(&pdev->dev);
 }
 
 static const struct of_device_id qpace_match_table[] = {
@@ -1338,37 +1724,31 @@ static const struct of_device_id qpace_match_table[] = {
 	{},
 };
 
-
 static int qpace_suspend(struct device *dev)
 {
+	unsigned long flags;
+	int ret = 0;
+
 	mutex_lock(&qpace_ref_lock);
-
-	/* Set suspended flag first to prevent new submissions */
-	qpace_suspended = true;
-	/* Ensure flag is visible before checking queues */
-	smp_wmb();
-
-	if (active_rings) {
-		/* new requests queued during suspend */
-		dev_err(dev, "active_rings not 0, abort suspend\n");
-		qpace_suspended = false;
-		mutex_unlock(&qpace_ref_lock);
-		return -EBUSY;
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	if (active_rings || active_urgent) {
+		ret = -EBUSY;
+	} else {
+		WRITE_ONCE(qpace_suspended, true);
 	}
-
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
 	mutex_unlock(&qpace_ref_lock);
-	return 0;
+
+	return ret;
 }
 
 static int qpace_resume(struct device *dev)
 {
-	mutex_lock(&qpace_ref_lock);
+	unsigned long flags;
 
-	if (active_rings)
-		dev_err(dev, "active_rings not 0, unexpected case\n");
-
-	qpace_suspended = false;
-	mutex_unlock(&qpace_ref_lock);
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	WRITE_ONCE(qpace_suspended, false);
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
 	return 0;
 }
 
@@ -1383,6 +1763,7 @@ static struct platform_driver qpace_driver = {
 	.driver = {
 		.name = "qcom-qpace",
 		.of_match_table = qpace_match_table,
+		.suppress_bind_attrs = true,
 		.pm = &qpace_pm_ops,
 	},
 };
