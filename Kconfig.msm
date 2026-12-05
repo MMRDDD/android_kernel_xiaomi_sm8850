@@ -16,6 +16,8 @@ source "$(KCONFIG_EXT_PREFIX)drivers/clk/qcom/Kconfig"
 
 source "$(KCONFIG_EXT_PREFIX)drivers/cpufreq/Kconfig.arm"
 
+source "$(KCONFIG_EXT_PREFIX)drivers/crypto/zstdp/Kconfig"
+
 source "$(KCONFIG_EXT_PREFIX)drivers/cpuidle/Kconfig"
 
 source "$(KCONFIG_EXT_PREFIX)drivers/devfreq/Kconfig"
@@ -105,6 +107,7 @@ source "$(KCONFIG_EXT_PREFIX)drivers/rpmsg/Kconfig"
 source "$(KCONFIG_EXT_PREFIX)drivers/soc/qcom/dcvs/Kconfig"
 
 source "$(KCONFIG_EXT_PREFIX)drivers/soc/qcom/Kconfig"
+
 
 source "$(KCONFIG_EXT_PREFIX)drivers/soc/qcom/mem_buf/Kconfig"
 
