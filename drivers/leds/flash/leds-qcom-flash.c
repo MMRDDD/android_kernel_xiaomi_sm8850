@@ -3,8 +3,11 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/leds.h>
 #include <linux/led-class-flash.h>
 #include <linux/module.h>
@@ -13,6 +16,7 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/soc/qcom/battery_charger.h>
+#include <linux/workqueue.h>
 #include <linux/iio/consumer.h>
 #include <media/v4l2-flash-led-class.h>
 
@@ -260,7 +264,9 @@ struct qcom_flash_led {
 	u32				current_in_use_ma;
 	u8				*chan_id;
 	u8				chan_count;
-	bool				enabled;
+	atomic64_t			als_flash_state;
+	struct delayed_work		als_flash_notify;
+	bool				als_flash_notify_ready;
 	bool				torch_enabled;
 };
 
@@ -539,10 +545,33 @@ static int set_flash_timeout(struct qcom_flash_led *led, u32 timeout_ms)
 	return 0;
 }
 
-static int set_flash_strobe(struct qcom_flash_led *led, enum led_strobe strobe, bool state)
+static void qcom_flash_notify_als(struct work_struct *work)
+{
+	struct qcom_flash_led *led =
+		container_of(to_delayed_work(work), struct qcom_flash_led, als_flash_notify);
+	s64 state = atomic64_read(&led->als_flash_state);
+	s64 remaining_ns = state < -1 ? -state - (s64)ktime_get_boottime_ns() : 0;
+
+	sysfs_notify(&led->flash.led_cdev.dev->kobj, NULL, "als_flash_state");
+	if (remaining_ns > 0) {
+		schedule_delayed_work(&led->als_flash_notify,
+				      max(1UL, nsecs_to_jiffies(remaining_ns)));
+	}
+}
+
+static void qcom_flash_stop_als_notify(void *data)
+{
+	struct qcom_flash_led *led = data;
+
+	disable_delayed_work_sync(&led->als_flash_notify);
+}
+
+static int set_flash_strobe(struct qcom_flash_led *led, enum led_strobe strobe, bool state,
+			    u32 timeout_ms)
 {
 	struct qcom_flash_data *flash_data = led->flash_data;
 	u8 strobe_sel, chan_en, chan_id, chan_mask = 0;
+	s64 previous, next, now;
 	int rc, i;
 
 	/* Set SW strobe config for all channels connected to the LED */
@@ -572,7 +601,22 @@ static int set_flash_strobe(struct qcom_flash_led *led, enum led_strobe strobe, 
 	if (rc)
 		return rc;
 
-	led->enabled = state;
+	previous = atomic64_read(&led->als_flash_state);
+	next = previous;
+	if (state) {
+		now = ktime_get_boottime_ns();
+		next = timeout_ms ? -(now + (s64)timeout_ms * NSEC_PER_MSEC) : -1;
+	} else if (previous < 0) {
+		now = ktime_get_boottime_ns();
+		next = previous < -1 ? min(now, -previous) : now;
+	}
+	if (next != previous) {
+		atomic64_set(&led->als_flash_state, next);
+		/* 相机定时器可在中断上下文切换闪光灯。 */
+		if (smp_load_acquire(&led->als_flash_notify_ready)) {
+			mod_delayed_work(system_wq, &led->als_flash_notify, 0);
+		}
+	}
 	return 0;
 }
 
@@ -580,6 +624,22 @@ static inline struct qcom_flash_led *flcdev_to_qcom_fled(struct led_classdev_fla
 {
 	return container_of(flcdev, struct qcom_flash_led, flash);
 }
+
+static ssize_t als_flash_state_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct led_classdev *lcdev = dev_get_drvdata(dev);
+	struct qcom_flash_led *led = flcdev_to_qcom_fled(lcdev_to_flcdev(lcdev));
+	s64 state = atomic64_read(&led->als_flash_state);
+
+	/* -1 表示已点亮，熄灯后保留启动时钟时间戳以记录短脉冲。 */
+	if (state < -1) {
+		/* 软件闪光达到硬件超时后即熄灭，即使相机尚未发出关闭请求。 */
+		state = (s64)ktime_get_boottime_ns() >= -state ? -state : -1;
+	}
+	return sysfs_emit(buf, "%lld\n", state);
+}
+static DEVICE_ATTR_RO(als_flash_state);
 
 static int qcom_flash_brightness_set(struct led_classdev_flash *fled_cdev, u32 brightness)
 {
@@ -602,7 +662,7 @@ static int qcom_flash_strobe_set(struct led_classdev_flash *fled_cdev, bool stat
 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
 	int rc;
 
-	rc = set_flash_strobe(led, SW_STROBE, false);
+	rc = set_flash_strobe(led, SW_STROBE, false, 0);
 	if (rc)
 		return rc;
 
@@ -622,14 +682,14 @@ static int qcom_flash_strobe_set(struct led_classdev_flash *fled_cdev, bool stat
 	if (rc)
 		return rc;
 
-	return set_flash_strobe(led, SW_STROBE, state);
+	return set_flash_strobe(led, SW_STROBE, state, led->flash_timeout_ms);
 }
 
 static int qcom_flash_strobe_get(struct led_classdev_flash *fled_cdev, bool *state)
 {
 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
 
-	*state = led->enabled;
+	*state = atomic64_read(&led->als_flash_state) < 0;
 	return 0;
 }
 
@@ -729,7 +789,7 @@ static int qcom_flash_led_brightness_set(struct led_classdev *led_cdev,
 
 	/* Ignore disabling torch LED when it's reenabled to avoid a flicker */
 	if (!led->torch_enabled) {
-		rc = set_flash_strobe(led, SW_STROBE, false);
+		rc = set_flash_strobe(led, SW_STROBE, false, 0);
 		if (rc)
 			return rc;
 
@@ -755,7 +815,7 @@ static int qcom_flash_led_brightness_set(struct led_classdev *led_cdev,
 	if (rc)
 		return rc;
 
-	rc = set_flash_strobe(led, SW_STROBE, enable);
+	rc = set_flash_strobe(led, SW_STROBE, enable, 0);
 	if (!rc)
 		led->torch_enabled = enable;
 
@@ -965,9 +1025,9 @@ static int qcom_flash_external_strobe_set(struct v4l2_flash *v4l2_flash, bool en
 		return rc;
 
 	if (enable)
-		return set_flash_strobe(led, HW_STROBE, true);
+		return set_flash_strobe(led, HW_STROBE, true, 0);
 	else
-		return set_flash_strobe(led, SW_STROBE, false);
+		return set_flash_strobe(led, SW_STROBE, false, 0);
 }
 
 static enum led_brightness
@@ -1157,6 +1217,19 @@ static int qcom_flash_register_led_device(struct device *dev,
 	if (rc < 0) {
 		dev_err(dev, "Register flash LED classdev failed, rc=%d\n", rc);
 		return rc;
+	}
+
+	if (flash->led_cdev.flags & LED_DEV_CAP_FLASH) {
+		INIT_DELAYED_WORK(&led->als_flash_notify, qcom_flash_notify_als);
+		rc = devm_add_action_or_reset(dev, qcom_flash_stop_als_notify, led);
+		if (!rc) {
+			rc = device_create_file(flash->led_cdev.dev, &dev_attr_als_flash_state);
+		}
+		if (rc) {
+			dev_warn(dev, "Failed to expose ALS flash state: %d\n", rc);
+		} else {
+			smp_store_release(&led->als_flash_notify_ready, true);
+		}
 	}
 
 	return qcom_flash_v4l2_init(dev, led, node);
