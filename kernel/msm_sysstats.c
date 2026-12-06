@@ -251,6 +251,7 @@ static int sysstats_task_cmd_attr_pid(struct genl_info *info)
 	struct task_struct *p;
 	size_t size;
 	u32 pid;
+	uid_t uid;
 	int rc;
 	u64 utime, stime;
 	const struct cred *tcred;
@@ -315,7 +316,8 @@ static int sysstats_task_cmd_attr_pid(struct genl_info *info)
 
 	rcu_read_lock();
 	tcred = __task_cred(tsk);
-	stats->uid = from_kuid_munged(current_user_ns(), tcred->uid);
+	uid = __kuid_val(tcred->uid);
+	stats->uid = uid == (uid_t)-1 ? overflowuid : uid;
 	stats->ppid = pid_alive(tsk) ?
 		task_tgid_nr_ns(rcu_dereference(tsk->real_parent),
 			task_active_pid_ns(current)) : 0;
