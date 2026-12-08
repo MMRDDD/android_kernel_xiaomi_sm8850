@@ -262,7 +262,7 @@ static int gh_unpopulate_vm_vcpu_info(gh_vmid_t vmid, gh_label_t cpu_idx,
 			goto out;
 		}
 		if (vcpu->vcpu_thread && vcpu->gunyah_vcpu) {
-			vcpu->gunyah_vcpu->vcpu_run->immediate_exit = true;
+			WRITE_ONCE(vcpu->gunyah_vcpu->vcpu_run->immediate_exit, true);
 			complete_all(&vcpu->gunyah_vcpu->ready);
 		} else {
 			gh_cleanup_proxy_vcpu(vcpu, vm);
@@ -506,6 +506,7 @@ static int __maybe_unused gh_vcpu_kthread(void *data)
 	struct gh_proxy_vcpu *proxy_vcpu = (struct gh_proxy_vcpu *)data;
 	struct gh_proxy_vm *vm = proxy_vcpu->vm;
 	struct gunyah_vcpu *vcpu = proxy_vcpu->gunyah_vcpu;
+	struct gunyah_vm *ghvm = vcpu->ghvm;
 	unsigned long resume_data[3] = { 0 };
 	struct gunyah_hypercall_vcpu_run_resp vcpu_run_resp;
 	enum gunyah_error gunyah_error = GUNYAH_ERROR_OK;
@@ -514,10 +515,12 @@ static int __maybe_unused gh_vcpu_kthread(void *data)
 	set_freezable();
 
 	while (!kthread_should_stop() && !ret) {
+		bool wait_for_ready = false;
 		u16 vmid;
+
 		mutex_lock(&vcpu->run_lock);
-		if (vcpu->vcpu_run->immediate_exit) {
-			ret = -EINTR;
+		if (READ_ONCE(vcpu->vcpu_run->immediate_exit) || !vcpu->rsc) {
+			ret = vcpu->rsc ? -EINTR : -ENODEV;
 			mutex_unlock(&vcpu->run_lock);
 			break;
 		}
@@ -541,15 +544,13 @@ static int __maybe_unused gh_vcpu_kthread(void *data)
 			case GUNYAH_VCPU_STATE_POWERED_OFF:
 				fallthrough;
 			case GUNYAH_VCPU_STATE_SYSTEM_OFF:
-				if (vcpu->vcpu_run->immediate_exit) {
+				if (READ_ONCE(vcpu->vcpu_run->immediate_exit)) {
 					ret = -EINTR;
 					break;
 				}
 				fallthrough;
 			case GUNYAH_VCPU_STATE_EXPECTS_WAKEUP:
-				ret = wait_for_completion_interruptible(
-					&vcpu->ready);
-				reinit_completion(&vcpu->ready);
+				wait_for_ready = true;
 				break;
 			case GUNYAH_VCPU_STATE_BLOCKED:
 				schedule();
@@ -576,6 +577,12 @@ static int __maybe_unused gh_vcpu_kthread(void *data)
 		}
 		mutex_unlock(&vcpu->run_lock);
 
+		/* The freezer may park this thread while it waits for a guest IRQ. */
+		if (wait_for_ready) {
+			ret = wait_for_completion_state(&vcpu->ready,
+							TASK_INTERRUPTIBLE | TASK_FREEZABLE);
+		}
+
 		try_to_freeze();
 	}
 
@@ -586,7 +593,8 @@ static int __maybe_unused gh_vcpu_kthread(void *data)
 	gh_cleanup_proxy_vcpu(proxy_vcpu, vm);
 	up_write(&gh_vm_rwsem);
 
-	gunyah_vm_put(vcpu->ghvm);
+	gunyah_vcpu_put(vcpu);
+	gunyah_vm_put(ghvm);
 
 	return ret;
 }
@@ -606,22 +614,23 @@ static void android_rvh_gh_before_vcpu_release(void *unused, u16 vmid,
 	if (!is_keep_running_enable(vmid))
 		return;
 
-	down_read(&gh_vm_rwsem);
+	down_write(&gh_vm_rwsem);
 	vm = gh_get_vm(vmid);
 	if (!vm || !vm->is_active)
 		goto unlock;
 
 	proxy_vcpu = xa_load(&vm->vcpus, vcpu_id);
-	if (!proxy_vcpu)
+	/* A replacement vCPU can be released before the old proxy exits. */
+	if (!proxy_vcpu || proxy_vcpu->vcpu_thread ||
+	    READ_ONCE(vcpu->vcpu_run->immediate_exit) ||
+	    vcpu->state == GUNYAH_VCPU_RUN_STATE_SYSTEM_DOWN) {
 		goto unlock;
-	/* Do not need to create kthread if VM is shutdown */
-	if (vcpu->vcpu_run->immediate_exit ||
-	    vcpu->state == GUNYAH_VCPU_RUN_STATE_SYSTEM_DOWN)
-		goto unlock;
-	/* VM instance already get a vcpu kref, only need to get VM kref here */
+	}
 	if (!gunyah_vm_get(vcpu->ghvm))
 		goto unlock;
 
+	/* The VM can remove the vCPU function while the proxy is waiting. */
+	gunyah_vcpu_get(vcpu);
 	proxy_vcpu->gunyah_vcpu = vcpu;
 
 	proxy_vcpu->vcpu_thread = kthread_run(gh_vcpu_kthread, proxy_vcpu,
@@ -633,11 +642,12 @@ static void android_rvh_gh_before_vcpu_release(void *unused, u16 vmid,
 		pr_err("Failed to create vcpu kthread for VM=%d vcpu=%d\n",
 		       vmid, vcpu_id);
 		gunyah_vm_put(vcpu->ghvm);
+		gunyah_vcpu_put(vcpu);
 		goto unlock;
 	}
 
 unlock:
-	up_read(&gh_vm_rwsem);
+	up_write(&gh_vm_rwsem);
 	return;
 }
 
