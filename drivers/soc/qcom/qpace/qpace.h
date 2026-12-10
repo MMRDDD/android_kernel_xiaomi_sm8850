@@ -123,6 +123,13 @@ int qpace_urgent_decompress(phys_addr_t input_addr,
 int qpace_decompress_page(const void *src, unsigned int len, void *dst);
 
 /*
+ * 压缩一页到容量为 capacity 的缓冲区。返回压缩字节数或负错误码。
+ * 直接内存访问使用驱动持有的暂存页。
+ * 调用者可在返回时立即释放自己的缓冲区。
+ */
+int qpace_compress_page(const void *src, void *dst, unsigned int capacity);
+
+/*
  * qpace_queue_copy() - queue a copy operation
  * @tr_num: The transfer ring to queue the request to
  * @src_addr: Input address of the object to copy
@@ -249,6 +256,12 @@ static inline int qpace_urgent_decompress(phys_addr_t input_addr,
 
 static inline int qpace_decompress_page(const void *src, unsigned int len,
 					void *dst)
+{
+	return -ENODEV;
+}
+
+static inline int qpace_compress_page(const void *src, void *dst,
+				      unsigned int capacity)
 {
 	return -ENODEV;
 }

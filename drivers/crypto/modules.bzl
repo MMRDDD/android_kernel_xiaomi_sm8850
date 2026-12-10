@@ -15,6 +15,7 @@ def register_modules(registry):
         srcs = [
             # do not sort
             "drivers/crypto/zstdp/zstdp.c",
+            "drivers/soc/qcom/qpace/qpace.h",
             "drivers/crypto/zstdp/zstd/common/debug.c",
             "drivers/crypto/zstdp/zstd/common/entropy_common.c",
             "drivers/crypto/zstdp/zstd/common/error_private.c",
@@ -76,4 +77,5 @@ def register_modules(registry):
         includes = [
             "drivers/crypto/zstdp/zstd",
         ],
+        deps = ["drivers/soc/qcom/qpace/qpace_drv"],
     )
