@@ -17,11 +17,6 @@ _unprotected_modules_map = {
         "drivers/block/zram/zram.ko",
         "mm/zsmalloc.ko",
     ],
-    "canoe_perf": [
-        # keep sorted
-        "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
-    ],
     "lahaina_consolidate": [
         # keep sorted
         "drivers/block/zram/zram.ko",
@@ -90,6 +85,7 @@ _unprotected_modules_map = {
     ]
     for t in xiaomi_targets
     for v in la_variants
+    if (t, v) != ("pudding", "perf")
 }
 
 def get_unprotected_vendor_modules_list(msm_target = None):
