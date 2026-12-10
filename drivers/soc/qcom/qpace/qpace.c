@@ -17,8 +17,10 @@
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/iopoll.h>
+#include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/highmem.h>
+#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <dt-bindings/interconnect/qcom,icc.h>
 
@@ -30,6 +32,7 @@
 #include <trace/events/qpace.h>
 
 #define QPACE_REG_PAGE_SIZE (1 << 12)
+#define QPACE_URGENT_TIMEOUT_US (100 * USEC_PER_MSEC)
 
 /*
  * General config, statistic and debug registers for QPaCE
@@ -95,6 +98,7 @@ static void __iomem *qpace_gen_cmd_regs;
 #define QPACE_WRITE_GEN_CMD_REG(offset, val) writel(val, qpace_gen_cmd_regs + offset)
 
 static bool qpace_suspended;
+static bool qpace_resume_failed;
 static struct icc_path *qpace_interconnect;
 static struct device *qpace_dev;
 static struct dev_pm_qos_request qos_req;
@@ -102,6 +106,7 @@ static DEFINE_SPINLOCK(qpace_state_lock);
 static unsigned int active_urgent;
 static unsigned int active_rings;
 static bool qpace_write_faulted;
+static bool qpace_page_compression_ready;
 static bool qpace_ring_faulted[NUM_RINGS];
 DEFINE_STATIC_KEY_FALSE(qpace_drv_probed);
 EXPORT_SYMBOL_GPL(qpace_drv_probed);
@@ -116,6 +121,9 @@ struct qpace_urgent_context {
 static DEFINE_RAW_SPINLOCK(qpace_urgent_lock);
 static struct qpace_urgent_context
 	qpace_urgent_contexts[NUM_TRS_ERS_URG_CMD_REGS];
+
+static void qpace_reap_urgent(struct work_struct *work);
+static DECLARE_DELAYED_WORK(qpace_urgent_reaper, qpace_reap_urgent);
 
 struct qpace_late_reaper {
 	struct delayed_work work;
@@ -271,23 +279,85 @@ static inline int qpace_urgent_command_trigger(phys_addr_t input_addr,
 
 	ret = read_poll_timeout_atomic(QPACE_READ_URG_CMD_REG, *stat_reg,
 		FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, *stat_reg) != OP_URG_ONGOING, 1,
-		100 * USEC_PER_MSEC, false, urg_reg_num, QPACE_URG_CMD_0_ED_STAT_OFFSET);
+			QPACE_URGENT_TIMEOUT_US, false, urg_reg_num,
+			QPACE_URG_CMD_0_ED_STAT_OFFSET);
 	return ret ? -ETIMEDOUT : 0;
 }
 
-static int qpace_urgent_begin(struct qpace_urgent_context **context)
+static void qpace_urgent_put(void)
 {
-	struct qpace_urgent_context *selected = NULL;
 	unsigned long flags;
-	int ret = -EBUSY;
-
-	if (!static_branch_unlikely(&qpace_drv_probed))
-		return -ENODEV;
 
 	spin_lock_irqsave(&qpace_state_lock, flags);
+	if (!--active_urgent && !active_rings) {
+		pm_relax(qpace_dev);
+	}
+	spin_unlock_irqrestore(&qpace_state_lock, flags);
+}
+
+static void qpace_reap_urgent(struct work_struct *work)
+{
+	unsigned long flags;
+	unsigned int reaped = 0;
+	bool pending = false;
+
+	raw_spin_lock_irqsave(&qpace_urgent_lock, flags);
+	for (int i = 0; i < ARRAY_SIZE(qpace_urgent_contexts); i++) {
+		struct qpace_urgent_context *context = &qpace_urgent_contexts[i];
+		u32 status;
+
+		if (!context->poisoned) {
+			continue;
+		}
+		status = QPACE_READ_URG_CMD_REG(i, QPACE_URG_CMD_0_ED_STAT_OFFSET);
+		if (FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, status) == OP_URG_ONGOING) {
+			pending = true;
+			continue;
+		}
+		/* 终止状态确认硬件已经结束访问，命令槽可重新用于解压。 */
+		context->poisoned = false;
+		reaped++;
+	}
+	raw_spin_unlock_irqrestore(&qpace_urgent_lock, flags);
+
+	if (pending) {
+		schedule_delayed_work(&qpace_urgent_reaper, HZ);
+	}
+	for (unsigned int i = 0; i < reaped; i++) {
+		qpace_urgent_put();
+		module_put(THIS_MODULE);
+	}
+}
+
+static int qpace_urgent_begin(struct qpace_urgent_context **context,
+			      enum urg_reg_cxts command)
+{
+	struct qpace_urgent_context *selected = NULL;
+	unsigned int nr_slots = ARRAY_SIZE(qpace_urgent_contexts);
+	bool healthy_slot = false;
+	unsigned long flags;
+
+	if (!static_branch_unlikely(&qpace_drv_probed)) {
+		return -ENODEV;
+	}
+
+	/* 缺页读回可使用全部命令槽，压缩留出一个供解压专用。 */
+	if (command == URG_COMP_CNTXT) {
+		nr_slots--;
+	}
+
+	spin_lock_irqsave(&qpace_state_lock, flags);
+	if (qpace_resume_failed) {
+		spin_unlock_irqrestore(&qpace_state_lock, flags);
+		return -EIO;
+	}
 	if (qpace_suspended) {
 		spin_unlock_irqrestore(&qpace_state_lock, flags);
 		return -EBUSY;
+	}
+	if (command == URG_COMP_CNTXT && qpace_write_faulted) {
+		spin_unlock_irqrestore(&qpace_state_lock, flags);
+		return -EIO;
 	}
 	if (!active_urgent++ && !active_rings) {
 		pm_stay_awake(qpace_dev);
@@ -295,27 +365,25 @@ static int qpace_urgent_begin(struct qpace_urgent_context **context)
 	spin_unlock_irqrestore(&qpace_state_lock, flags);
 
 	raw_spin_lock_irqsave(&qpace_urgent_lock, flags);
-	for (int i = 0; i < ARRAY_SIZE(qpace_urgent_contexts); i++) {
-		unsigned int slot = (raw_smp_processor_id() + i) %
-				    ARRAY_SIZE(qpace_urgent_contexts);
+	for (int i = 0; i < nr_slots; i++) {
+		unsigned int slot = (raw_smp_processor_id() + i) % nr_slots;
 		struct qpace_urgent_context *candidate = &qpace_urgent_contexts[slot];
 
-		if (!candidate->busy && !candidate->poisoned) {
+		if (candidate->poisoned) {
+			continue;
+		}
+		healthy_slot = true;
+		if (!candidate->busy) {
 			candidate->busy = true;
 			selected = candidate;
-			ret = 0;
 			break;
 		}
 	}
 	raw_spin_unlock_irqrestore(&qpace_urgent_lock, flags);
 
 	if (!selected) {
-		spin_lock_irqsave(&qpace_state_lock, flags);
-		if (!--active_urgent && !active_rings) {
-			pm_relax(qpace_dev);
-		}
-		spin_unlock_irqrestore(&qpace_state_lock, flags);
-		return ret;
+		qpace_urgent_put();
+		return healthy_slot ? -EAGAIN : -EIO;
 	}
 
 	*context = selected;
@@ -327,23 +395,22 @@ static void qpace_urgent_end(struct qpace_urgent_context *context,
 {
 	unsigned long flags;
 
+	if (poison_context) {
+		__module_get(THIS_MODULE);
+	}
 	raw_spin_lock_irqsave(&qpace_urgent_lock, flags);
-	if (poison_context)
+	if (poison_context) {
 		context->poisoned = true;
+	}
 	context->busy = false;
 	raw_spin_unlock_irqrestore(&qpace_urgent_lock, flags);
 
 	if (poison_context) {
-		/* 硬件可能继续访问暂存页，保留页和活动引用直至重启。 */
-		__module_get(THIS_MODULE);
+		/* 完成状态出现前，保留硬件仍可能访问的暂存页。 */
+		schedule_delayed_work(&qpace_urgent_reaper, 1);
 		return;
 	}
-
-	spin_lock_irqsave(&qpace_state_lock, flags);
-	if (!--active_urgent && !active_rings) {
-		pm_relax(qpace_dev);
-	}
-	spin_unlock_irqrestore(&qpace_state_lock, flags);
+	qpace_urgent_put();
 }
 
 static void qpace_mark_write_fault(void)
@@ -356,20 +423,40 @@ static void qpace_mark_write_fault(void)
 }
 
 static int qpace_urgent_page(const void *src, unsigned int input_size,
-			     void *dst, enum urg_reg_cxts command)
+			     void *dst, unsigned int capacity,
+			     enum urg_reg_cxts command)
 {
 	struct qpace_urgent_context *context;
 	phys_addr_t input_addr, output_addr;
 	u32 status;
+	unsigned int code;
 	unsigned int output_size;
-	int ret;
+	int ret, begin_ret;
 
-	if (!src || !dst || !input_size || input_size > PAGE_SIZE)
+	if (!src || !dst || !input_size || input_size > PAGE_SIZE) {
 		return -EINVAL;
+	}
 
-	ret = qpace_urgent_begin(&context);
-	if (ret)
-		return ret;
+	/*
+	 * 保持持槽者可运行，让其他 CPU 在所有健康命令槽均被占用时
+	 * 有界等待读回。新压缩请求遇到拥堵时直接回到软件压缩。
+	 */
+	preempt_disable();
+	if (command == URG_DECOMP_CNTXT) {
+		ret = read_poll_timeout_atomic(qpace_urgent_begin, begin_ret,
+				begin_ret != -EAGAIN, 1, QPACE_URGENT_TIMEOUT_US,
+				false, &context, command);
+		if (ret || begin_ret == -EBUSY) {
+			ret = -EAGAIN;
+		} else {
+			ret = begin_ret;
+		}
+	} else {
+		ret = qpace_urgent_begin(&context, command);
+	}
+	if (ret) {
+		goto out_preempt;
+	}
 
 	memcpy(page_address(context->input_page), src, input_size);
 	input_addr = page_to_phys(context->input_page);
@@ -381,31 +468,42 @@ static int qpace_urgent_page(const void *src, unsigned int input_size,
 	if (ret) {
 		qpace_mark_write_fault();
 		qpace_urgent_end(context, true);
-		return ret;
+		goto out_preempt;
 	}
 
-	if (FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, status) != OP_OK) {
-		unsigned int code = FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, status);
-
-		if (code == OP_BUS_ERROR || code == OP_TIMED_OUT)
+	code = FIELD_GET(URG_CMD_0_ED_STAT_COMP_CODE, status);
+	if (command == URG_COMP_CNTXT &&
+	    (code == QPACE_COMP_TOO_BIG ||
+	     (code == OP_OK && (status & URG_CMD_0_ED_STAT_RF)))) {
+		ret = -ENOSPC;
+		goto out_release;
+	}
+	if (code != OP_OK) {
+		if (code == OP_BUS_ERROR || code == OP_TIMED_OUT) {
 			qpace_mark_write_fault();
-		qpace_urgent_end(context, false);
-		return -EIO;
+		}
+		ret = -EIO;
+		goto out_release;
 	}
 
 	output_size = FIELD_GET(URG_CMD_0_ED_STAT_SIZE, status);
-	if (command == URG_DECOMP_CNTXT && output_size != PAGE_SIZE) {
-		qpace_urgent_end(context, false);
-		return -EIO;
+	if (!output_size || output_size > PAGE_SIZE ||
+	    (command == URG_DECOMP_CNTXT && output_size != PAGE_SIZE)) {
+		ret = -EIO;
+		goto out_release;
 	}
-	if (!output_size || output_size > PAGE_SIZE) {
-		qpace_urgent_end(context, false);
-		return -EIO;
+	if (output_size > capacity) {
+		ret = -ENOSPC;
+		goto out_release;
 	}
 
 	memcpy(dst, page_address(context->output_page), output_size);
+	ret = output_size;
+out_release:
 	qpace_urgent_end(context, false);
-	return output_size;
+out_preempt:
+	preempt_enable();
+	return ret;
 }
 
 /*
@@ -433,7 +531,7 @@ int qpace_urgent_compress(phys_addr_t input_addr, phys_addr_t output_addr)
 	output_page = pfn_to_page(PHYS_PFN(output_addr));
 	input = kmap_local_page(input_page);
 	output = kmap_local_page(output_page);
-	ret = qpace_urgent_page(input, PAGE_SIZE, output, URG_COMP_CNTXT);
+	ret = qpace_urgent_page(input, PAGE_SIZE, output, PAGE_SIZE, URG_COMP_CNTXT);
 	kunmap_local(output);
 	kunmap_local(input);
 	return ret;
@@ -473,7 +571,8 @@ int qpace_urgent_decompress(phys_addr_t input_addr,
 	output = kmap_local_page(output_page);
 	trace_start_qpace_urgent_decompress((void *)input_addr,
 					    (void *)output_addr, input_size);
-	ret = qpace_urgent_page(input + offset, input_size, output, URG_DECOMP_CNTXT);
+	ret = qpace_urgent_page(input + offset, input_size, output, PAGE_SIZE,
+			       URG_DECOMP_CNTXT);
 	trace_end_qpace_urgent_decompress((void *)input_addr,
 					  (void *)output_addr, input_size, ret);
 	kunmap_local(output);
@@ -487,11 +586,51 @@ int qpace_decompress_page(const void *src, unsigned int len, void *dst)
 	int ret;
 
 	trace_start_qpace_urgent_decompress((void *)src, dst, len);
-	ret = qpace_urgent_page(src, len, dst, URG_DECOMP_CNTXT);
+	ret = qpace_urgent_page(src, len, dst, PAGE_SIZE, URG_DECOMP_CNTXT);
 	trace_end_qpace_urgent_decompress((void *)src, dst, len, ret);
 	return ret == PAGE_SIZE ? 0 : ret < 0 ? ret : -EIO;
 }
 EXPORT_SYMBOL_GPL(qpace_decompress_page);
+
+int qpace_compress_page(const void *src, void *dst, unsigned int capacity)
+{
+	if (!READ_ONCE(qpace_page_compression_ready) || !qpace_write_ready()) {
+		return -ENODEV;
+	}
+
+	return qpace_urgent_page(src, PAGE_SIZE, dst, capacity, URG_COMP_CNTXT);
+}
+EXPORT_SYMBOL_GPL(qpace_compress_page);
+
+static int qpace_test_page_compression(void)
+{
+	u8 *input, *compressed, *output;
+	int len, ret;
+
+	input = vzalloc(3 * PAGE_SIZE);
+	if (!input) {
+		return -ENOMEM;
+	}
+	compressed = input + PAGE_SIZE;
+	output = compressed + PAGE_SIZE;
+	for (unsigned int i = 0; i < PAGE_SIZE; i++) {
+		input[i] = (i % 64) ^ (i / 256);
+	}
+
+	len = qpace_urgent_page(input, PAGE_SIZE, compressed, PAGE_SIZE - 1,
+			       URG_COMP_CNTXT);
+	if (len < 0) {
+		ret = len;
+		goto out;
+	}
+	ret = qpace_decompress_page(compressed, len, output);
+	if (!ret && memcmp(input, output, PAGE_SIZE)) {
+		ret = -EIO;
+	}
+out:
+	vfree(input);
+	return ret;
+}
 
 /*
  * =============================================================================
@@ -1704,6 +1843,15 @@ static int qpace_probe(struct platform_device *pdev)
 	/* 在其他 CPU 通过探测标志使用驱动前发布初始化结果。 */
 	smp_mb();
 	static_branch_enable(&qpace_drv_probed);
+	if (IS_ENABLED(CONFIG_MEMCOMP) && IS_ENABLED(CONFIG_CRYPTO_ZSTDP) &&
+	    IS_ENABLED(CONFIG_ARM64_4K_PAGES)) {
+		ret = qpace_test_page_compression();
+		if (ret) {
+			dev_warn(dev, "QPaCE urgent round-trip failed: %d\n", ret);
+		} else {
+			WRITE_ONCE(qpace_page_compression_ready, true);
+		}
+	}
 	return 0;
 
 power_off:
@@ -1713,7 +1861,9 @@ power_off:
 
 static void qpace_remove(struct platform_device *pdev)
 {
+	WRITE_ONCE(qpace_page_compression_ready, false);
 	static_branch_disable(&qpace_drv_probed);
+	cancel_delayed_work_sync(&qpace_urgent_reaper);
 	for (int i = 0; i < NUM_RINGS; i++) {
 		cancel_delayed_work_sync(&qpace_late_reapers[i].work);
 	}
@@ -1754,6 +1904,9 @@ static int qpace_resume(struct device *dev)
 	mutex_lock(&qpace_ref_lock);
 	if (!QPACE_READ_GEN_CORE_REG(QPACE_CORE_OPER_CORE_READY_OFFSET) &&
 	    !_qpace_power_on()) {
+		spin_lock_irqsave(&qpace_state_lock, flags);
+		qpace_resume_failed = true;
+		spin_unlock_irqrestore(&qpace_state_lock, flags);
 		mutex_unlock(&qpace_ref_lock);
 		dev_err(dev, "QPaCE did not start after resume\n");
 		return -EIO;
@@ -1761,6 +1914,7 @@ static int qpace_resume(struct device *dev)
 
 	qpace_program_hardware();
 	spin_lock_irqsave(&qpace_state_lock, flags);
+	qpace_resume_failed = false;
 	WRITE_ONCE(qpace_suspended, false);
 	spin_unlock_irqrestore(&qpace_state_lock, flags);
 	mutex_unlock(&qpace_ref_lock);
