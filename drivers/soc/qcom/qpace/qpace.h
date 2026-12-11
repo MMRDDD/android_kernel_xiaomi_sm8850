@@ -81,6 +81,7 @@ enum ring_vals {
 #define RING_SIZE_ORDER 0
 #define DESCRIPTOR_SIZE 32
 #define DESCRIPTORS_PER_RING ((PAGE_SIZE << RING_SIZE_ORDER) / DESCRIPTOR_SIZE)
+#define QPACE_COMPRESS_BATCH_MAX (DESCRIPTORS_PER_RING - 1)
 
 typedef void (*process_ed_fn)(struct qpace_event_descriptor *ed, int ed_index);
 
@@ -123,13 +124,6 @@ int qpace_urgent_decompress(phys_addr_t input_addr,
 int qpace_decompress_page(const void *src, unsigned int len, void *dst);
 
 /*
- * 压缩一页到容量为 capacity 的缓冲区。返回压缩字节数或负错误码。
- * 直接内存访问使用驱动持有的暂存页。
- * 调用者可在返回时立即释放自己的缓冲区。
- */
-int qpace_compress_page(const void *src, void *dst, unsigned int capacity);
-
-/*
  * qpace_queue_copy() - queue a copy operation
  * @tr_num: The transfer ring to queue the request to
  * @src_addr: Input address of the object to copy
@@ -159,6 +153,16 @@ int qpace_queue_compress(int tr_num, phys_addr_t src_addr,
 int qpace_queue_compress_batch(int tr_num,
 			       const struct qpace_compress_request *requests,
 			       unsigned int count);
+
+bool qpace_compress_batch_ready(void);
+
+/*
+ * 调用者持有 qpace_try_get() 获取的设备活动引用。阻塞至批处理完成，
+ * 成功时按请求顺序写入压缩字节数或单页错误码。整批失败时须释放
+ * 活动引用，直到下次成功获取引用才可读写这些直接内存访问页。
+ */
+int qpace_compress_batch(const struct qpace_compress_request *requests,
+			 unsigned int count, int *lengths);
 
 /*
  * qpace_check_compress_err() - check a compression result
@@ -260,12 +264,6 @@ static inline int qpace_decompress_page(const void *src, unsigned int len,
 	return -ENODEV;
 }
 
-static inline int qpace_compress_page(const void *src, void *dst,
-				      unsigned int capacity)
-{
-	return -ENODEV;
-}
-
 static inline int qpace_queue_copy(int tr_num, phys_addr_t src_addr,
 				    phys_addr_t dst_addr, size_t copy_size)
 {
@@ -281,6 +279,17 @@ static inline int qpace_queue_compress(int tr_num, phys_addr_t src_addr,
 static inline int qpace_queue_compress_batch(int tr_num,
 					     const struct qpace_compress_request *requests,
 					     unsigned int count)
+{
+	return -ENODEV;
+}
+
+static inline bool qpace_compress_batch_ready(void)
+{
+	return false;
+}
+
+static inline int qpace_compress_batch(const struct qpace_compress_request *requests,
+				       unsigned int count, int *lengths)
 {
 	return -ENODEV;
 }

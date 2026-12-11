@@ -20,7 +20,6 @@
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/highmem.h>
-#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <dt-bindings/interconnect/qcom,icc.h>
 
@@ -106,7 +105,7 @@ static DEFINE_SPINLOCK(qpace_state_lock);
 static unsigned int active_urgent;
 static unsigned int active_rings;
 static bool qpace_write_faulted;
-static bool qpace_page_compression_ready;
+static bool qpace_ring_compression_ready;
 static bool qpace_ring_faulted[NUM_RINGS];
 DEFINE_STATIC_KEY_FALSE(qpace_drv_probed);
 EXPORT_SYMBOL_GPL(qpace_drv_probed);
@@ -592,46 +591,6 @@ int qpace_decompress_page(const void *src, unsigned int len, void *dst)
 }
 EXPORT_SYMBOL_GPL(qpace_decompress_page);
 
-int qpace_compress_page(const void *src, void *dst, unsigned int capacity)
-{
-	if (!READ_ONCE(qpace_page_compression_ready) || !qpace_write_ready()) {
-		return -ENODEV;
-	}
-
-	return qpace_urgent_page(src, PAGE_SIZE, dst, capacity, URG_COMP_CNTXT);
-}
-EXPORT_SYMBOL_GPL(qpace_compress_page);
-
-static int qpace_test_page_compression(void)
-{
-	u8 *input, *compressed, *output;
-	int len, ret;
-
-	input = vzalloc(3 * PAGE_SIZE);
-	if (!input) {
-		return -ENOMEM;
-	}
-	compressed = input + PAGE_SIZE;
-	output = compressed + PAGE_SIZE;
-	for (unsigned int i = 0; i < PAGE_SIZE; i++) {
-		input[i] = (i % 64) ^ (i / 256);
-	}
-
-	len = qpace_urgent_page(input, PAGE_SIZE, compressed, PAGE_SIZE - 1,
-			       URG_COMP_CNTXT);
-	if (len < 0) {
-		ret = len;
-		goto out;
-	}
-	ret = qpace_decompress_page(compressed, len, output);
-	if (!ret && memcmp(input, output, PAGE_SIZE)) {
-		ret = -EIO;
-	}
-out:
-	vfree(input);
-	return ret;
-}
-
 /*
  * =============================================================================
  * Ring init code
@@ -646,6 +605,7 @@ struct transfer_ring {
 
 	size_t item_count;
 	bool submitted;
+	bool exclusive;
 	struct page *input_pages[DESCRIPTORS_PER_RING];
 	struct page *output_pages[DESCRIPTORS_PER_RING];
 };
@@ -1022,6 +982,7 @@ static void put_ring(int ring_num, int  n_consumed_entries)
 
 	if (!tr->item_count) {
 		tr->submitted = false;
+		tr->exclusive = false;
 		_put_qpace();
 	}
 
@@ -1115,16 +1076,16 @@ int qpace_queue_compress(int tr_num, phys_addr_t src_addr, phys_addr_t dst_addr)
 }
 EXPORT_SYMBOL_GPL(qpace_queue_compress);
 
-int qpace_queue_compress_batch(int tr_num,
-			       const struct qpace_compress_request *requests,
-			       unsigned int count)
+static int __qpace_queue_compress_batch(int tr_num,
+				      const struct qpace_compress_request *requests,
+				      unsigned int count, bool exclusive)
 {
 	struct transfer_ring *ring;
 	unsigned long flags;
 	int first_slot, ret = 0;
 
 	if (tr_num != COMPRESS_RING || !requests || !count ||
-	    count > DESCRIPTORS_PER_RING - 1)
+	    count > QPACE_COMPRESS_BATCH_MAX)
 		return -EINVAL;
 	if (!static_branch_unlikely(&qpace_drv_probed))
 		return -ENODEV;
@@ -1144,7 +1105,12 @@ int qpace_queue_compress_batch(int tr_num,
 	if (ret)
 		goto out_unlock;
 
-	if (ring->submitted || ring->item_count > DESCRIPTORS_PER_RING - 1 - count) {
+	if (exclusive && ring->item_count) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+	if (ring->submitted || ring->exclusive ||
+	    ring->item_count > QPACE_COMPRESS_BATCH_MAX - count) {
 		ret = -ENOSPC;
 		goto out_unlock;
 	}
@@ -1184,10 +1150,19 @@ int qpace_queue_compress_batch(int tr_num,
 		transfer_ring_increment(ring);
 	}
 	ring->item_count += count;
+	/* 整批调用者独占本轮传输环，直到完成回收。 */
+	ring->exclusive = exclusive;
 
 out_unlock:
 	mutex_unlock(&qpace_ref_lock);
 	return ret ? ret : first_slot;
+}
+
+int qpace_queue_compress_batch(int tr_num,
+			       const struct qpace_compress_request *requests,
+			       unsigned int count)
+{
+	return __qpace_queue_compress_batch(tr_num, requests, count, false);
 }
 EXPORT_SYMBOL_GPL(qpace_queue_compress_batch);
 
@@ -1360,8 +1335,24 @@ static inline void qpace_free_er_entries(int er_num, int n_consumed_entries)
 	put_ring(er_num, n_consumed_entries);
 }
 
-int qpace_consume_er(int er_num, process_ed_fn success_handler,
-		     process_ed_fn fail_handler, bool consume)
+struct qpace_batch_results {
+	int *lengths;
+	unsigned int first_slot;
+};
+
+static int qpace_compress_result(const struct qpace_event_descriptor *ed)
+{
+	if (ed->completion_code == QPACE_COMP_TOO_BIG ||
+	    (ed->completion_code == OP_OK && ed->replication_found))
+		return -ENOSPC;
+	if (ed->completion_code != OP_OK || !ed->size || ed->size >= PAGE_SIZE)
+		return -EIO;
+	return ed->size;
+}
+
+static int __qpace_consume_er(int er_num, process_ed_fn success_handler,
+			      process_ed_fn fail_handler, bool consume,
+			      struct qpace_batch_results *results)
 {
 	struct event_ring *ring;
 	struct transfer_ring *tr;
@@ -1408,6 +1399,12 @@ int qpace_consume_er(int er_num, process_ed_fn success_handler,
 		    ed->completion_code == OP_TIMED_OUT) {
 			qpace_mark_write_fault();
 		}
+		if (results) {
+			unsigned int index = (slot + DESCRIPTORS_PER_RING -
+					      results->first_slot) % DESCRIPTORS_PER_RING;
+
+			results->lengths[index] = qpace_compress_result(ed);
+		}
 		handler = ed->completion_code == OP_OK ? success_handler : fail_handler;
 		if (handler) {
 			handler(ed, slot);
@@ -1434,6 +1431,12 @@ int qpace_consume_er(int er_num, process_ed_fn success_handler,
 	}
 	return count;
 }
+
+int qpace_consume_er(int er_num, process_ed_fn success_handler,
+		     process_ed_fn fail_handler, bool consume)
+{
+	return __qpace_consume_er(er_num, success_handler, fail_handler, consume, NULL);
+}
 EXPORT_SYMBOL_GPL(qpace_consume_er);
 
 static void qpace_reap_late(struct work_struct *work)
@@ -1459,9 +1462,10 @@ static void qpace_reap_late(struct work_struct *work)
 	module_put(THIS_MODULE);
 }
 
-void qpace_drain_late(int ring_num)
+static void __qpace_drain_late(int ring_num, bool exclusive)
 {
 	struct qpace_late_reaper *reaper;
+	struct transfer_ring *ring;
 	unsigned long flags;
 
 	if (ring_num < 0 || ring_num >= NUM_RINGS ||
@@ -1470,8 +1474,10 @@ void qpace_drain_late(int ring_num)
 	}
 
 	reaper = &qpace_late_reapers[ring_num];
+	ring = &tr_rings[ring_num];
 	mutex_lock(&qpace_ref_lock);
-	if (tr_rings[ring_num].item_count && !reaper->draining) {
+	if (ring->item_count && ring->submitted && ring->exclusive == exclusive &&
+	    !reaper->draining) {
 		spin_lock_irqsave(&qpace_state_lock, flags);
 		WRITE_ONCE(qpace_ring_faulted[ring_num], true);
 		spin_unlock_irqrestore(&qpace_state_lock, flags);
@@ -1481,7 +1487,109 @@ void qpace_drain_late(int ring_num)
 	}
 	mutex_unlock(&qpace_ref_lock);
 }
+
+void qpace_drain_late(int ring_num)
+{
+	__qpace_drain_late(ring_num, false);
+}
 EXPORT_SYMBOL_GPL(qpace_drain_late);
+
+bool qpace_compress_batch_ready(void)
+{
+	return READ_ONCE(qpace_ring_compression_ready) && qpace_write_ready();
+}
+EXPORT_SYMBOL_GPL(qpace_compress_batch_ready);
+
+static int qpace_run_compress_batch(const struct qpace_compress_request *requests,
+				    unsigned int count, int *lengths)
+{
+	struct qpace_batch_results results = { .lengths = lengths };
+	int first_slot, ret, consumed;
+
+	first_slot = __qpace_queue_compress_batch(COMPRESS_RING, requests, count, true);
+	if (first_slot < 0)
+		return first_slot;
+
+	results.first_slot = first_slot;
+	qpace_trigger_tr(COMPRESS_RING);
+	ret = qpace_wait_for_tr_consumption(COMPRESS_RING, count, false);
+	consumed = __qpace_consume_er(COMPRESS_RING, NULL, NULL, true, &results);
+	if (consumed == count)
+		return 0;
+
+	__qpace_drain_late(COMPRESS_RING, true);
+	return ret ?: -EIO;
+}
+
+int qpace_compress_batch(const struct qpace_compress_request *requests,
+			 unsigned int count, int *lengths)
+{
+	if (!lengths)
+		return -EINVAL;
+	if (!qpace_compress_batch_ready())
+		return -ENODEV;
+
+	return qpace_run_compress_batch(requests, count, lengths);
+}
+EXPORT_SYMBOL_GPL(qpace_compress_batch);
+
+static int qpace_test_ring_compression(void)
+{
+	struct qpace_compress_request requests[2] = {};
+	struct page *output_page;
+	int lengths[ARRAY_SIZE(requests)];
+	int ret = -ENOMEM;
+
+	output_page = alloc_page(GFP_KERNEL);
+	if (!output_page)
+		return -ENOMEM;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(requests); i++) {
+		u8 *input;
+
+		requests[i].input_page = alloc_page(GFP_KERNEL);
+		requests[i].output_page = alloc_page(GFP_KERNEL);
+		if (!requests[i].input_page || !requests[i].output_page)
+			goto out;
+
+		input = page_address(requests[i].input_page);
+		for (unsigned int j = 0; j < PAGE_SIZE; j++)
+			input[j] = (j % 64) ^ (j / 256) ^ i;
+	}
+
+	ret = qpace_try_get();
+	if (ret)
+		goto out;
+	ret = qpace_run_compress_batch(requests, ARRAY_SIZE(requests), lengths);
+	put_qpace();
+	if (ret)
+		goto out;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(requests); i++) {
+		ret = lengths[i];
+		if (ret < 0)
+			break;
+		ret = qpace_decompress_page(page_address(requests[i].output_page),
+					    lengths[i], page_address(output_page));
+		if (ret)
+			break;
+		if (memcmp(page_address(requests[i].input_page),
+			   page_address(output_page), PAGE_SIZE)) {
+			ret = -EIO;
+			break;
+		}
+	}
+
+out:
+	for (unsigned int i = 0; i < ARRAY_SIZE(requests); i++) {
+		if (requests[i].input_page)
+			put_page(requests[i].input_page);
+		if (requests[i].output_page)
+			put_page(requests[i].output_page);
+	}
+	__free_page(output_page);
+	return ret;
+}
 
 /*
  * =============================================================================
@@ -1845,12 +1953,11 @@ static int qpace_probe(struct platform_device *pdev)
 	static_branch_enable(&qpace_drv_probed);
 	if (IS_ENABLED(CONFIG_MEMCOMP) && IS_ENABLED(CONFIG_CRYPTO_ZSTDP) &&
 	    IS_ENABLED(CONFIG_ARM64_4K_PAGES)) {
-		ret = qpace_test_page_compression();
-		if (ret) {
-			dev_warn(dev, "QPaCE urgent round-trip failed: %d\n", ret);
-		} else {
-			WRITE_ONCE(qpace_page_compression_ready, true);
-		}
+		ret = qpace_test_ring_compression();
+		if (ret)
+			dev_warn(dev, "QPaCE compression ring round-trip failed: %d\n", ret);
+		else
+			WRITE_ONCE(qpace_ring_compression_ready, true);
 	}
 	return 0;
 
@@ -1861,7 +1968,7 @@ power_off:
 
 static void qpace_remove(struct platform_device *pdev)
 {
-	WRITE_ONCE(qpace_page_compression_ready, false);
+	WRITE_ONCE(qpace_ring_compression_ready, false);
 	static_branch_disable(&qpace_drv_probed);
 	cancel_delayed_work_sync(&qpace_urgent_reaper);
 	for (int i = 0; i < NUM_RINGS; i++) {
