@@ -3,7 +3,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
-struct page;
+#include <linux/mm.h>
 
 struct qpace_transfer_descriptor {
 	uint64_t dst_addr;
@@ -67,6 +67,13 @@ struct qpace_event_descriptor {
 	uint32_t reserved;
 };
 
+/* 仅将线性映射内的完整普通页交给硬件，并保留页引用直到完成。 */
+static inline bool qpace_direct_input(struct page *page)
+{
+	return !PageSlab(page) && !PageReserved(page) && !is_zone_device_page(page) &&
+	       page_to_phys(page) <= GENMASK_ULL(35, 0) - (PAGE_SIZE - 1);
+}
+
 struct qpace_compress_request {
 	struct page *input_page;
 	struct page *output_page;
@@ -81,6 +88,14 @@ enum ring_vals {
 #define RING_SIZE_ORDER 0
 #define DESCRIPTOR_SIZE 32
 #define DESCRIPTORS_PER_RING ((PAGE_SIZE << RING_SIZE_ORDER) / DESCRIPTOR_SIZE)
+#define QPACE_COMPRESS_BATCH_MAX (DESCRIPTORS_PER_RING - 1)
+
+/* 单个工作线程串行追加和回收，中断只唤醒该线程。 */
+struct qpace_stream {
+	struct workqueue_struct *wq;
+	struct work_struct *work;
+	int lengths[DESCRIPTORS_PER_RING];
+};
 
 typedef void (*process_ed_fn)(struct qpace_event_descriptor *ed, int ed_index);
 
@@ -119,15 +134,18 @@ int qpace_urgent_decompress(phys_addr_t input_addr,
 			    phys_addr_t output_addr,
 			    size_t input_size);
 
+/* 同步压缩整页，返回有效字节数或负错误码。 */
+int qpace_compress_page(const void *src, void *dst, unsigned int capacity);
+
+/* 追加成功后返回首个硬件槽号。完成长度按槽号写入 stream。 */
+int qpace_append(struct qpace_stream *stream,
+		 const struct qpace_compress_request *requests, unsigned int count);
+
+/* 回收事件，停滞时再通知一次，超时后隔离未完成页。 */
+int qpace_poll(struct qpace_stream *stream);
+
 /* Decompress through driver-owned aligned pages so timeout cannot DMA to caller memory. */
 int qpace_decompress_page(const void *src, unsigned int len, void *dst);
-
-/*
- * 压缩一页到容量为 capacity 的缓冲区。返回压缩字节数或负错误码。
- * 直接内存访问使用驱动持有的暂存页。
- * 调用者可在返回时立即释放自己的缓冲区。
- */
-int qpace_compress_page(const void *src, void *dst, unsigned int capacity);
 
 /*
  * qpace_queue_copy() - queue a copy operation
@@ -159,6 +177,8 @@ int qpace_queue_compress(int tr_num, phys_addr_t src_addr,
 int qpace_queue_compress_batch(int tr_num,
 			       const struct qpace_compress_request *requests,
 			       unsigned int count);
+
+bool qpace_compress_batch_ready(void);
 
 /*
  * qpace_check_compress_err() - check a compression result
@@ -254,14 +274,24 @@ static inline int qpace_urgent_decompress(phys_addr_t input_addr,
 	return -EINVAL;
 }
 
-static inline int qpace_decompress_page(const void *src, unsigned int len,
-					void *dst)
+static inline int qpace_compress_page(const void *src, void *dst, unsigned int capacity)
 {
 	return -ENODEV;
 }
 
-static inline int qpace_compress_page(const void *src, void *dst,
-				      unsigned int capacity)
+static inline int qpace_append(struct qpace_stream *stream,
+			       const struct qpace_compress_request *requests, unsigned int count)
+{
+	return -ENODEV;
+}
+
+static inline int qpace_poll(struct qpace_stream *stream)
+{
+	return -ENODEV;
+}
+
+static inline int qpace_decompress_page(const void *src, unsigned int len,
+					void *dst)
 {
 	return -ENODEV;
 }
@@ -283,6 +313,11 @@ static inline int qpace_queue_compress_batch(int tr_num,
 					     unsigned int count)
 {
 	return -ENODEV;
+}
+
+static inline bool qpace_compress_batch_ready(void)
+{
+	return false;
 }
 
 static inline bool qpace_check_compress_err(struct qpace_event_descriptor *ed)
