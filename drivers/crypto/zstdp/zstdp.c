@@ -794,8 +794,8 @@ static int __init zstdp_mod_init(void)
 	if (ret) {
 		return ret;
 	}
-	if (IS_ENABLED(CONFIG_MEMCOMP) && IS_ENABLED(CONFIG_ARM64_4K_PAGES) &&
-	    qpace_compress_batch_ready()) {
+	/* 设备探测可能晚于模块加载，提交请求时再检查压缩环。 */
+	if (IS_ENABLED(CONFIG_MEMCOMP) && IS_ENABLED(CONFIG_ARM64_4K_PAGES)) {
 		ret = zstdp_acomp_init();
 		if (ret) {
 			pr_warn("qpace-lzq: async setup failed: %d\n", ret);
